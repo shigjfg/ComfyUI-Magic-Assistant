@@ -24,6 +24,11 @@ import math
 import stat
 import sqlite3
 import importlib.util
+import io
+import struct
+import zlib
+import threading
+import webbrowser
 from datetime import datetime, timezone
 from collections import defaultdict
 
@@ -1522,6 +1527,15 @@ async def get_lora_list(request):
             _META_INVENTORY_CACHE["data"] = inv
             _META_INVENTORY_CACHE["t"] = time.time()
             return web.json_response(inv)
+        # rescan=1：清理 folder_paths 的 loras 目录缓存再读取，刚下载放入目录的模型可即时识别
+        if request.query.get("rescan", "").lower() in ("1", "true", "yes"):
+            try:
+                folder_paths.filename_list_cache.pop("loras", None)
+                helper = getattr(folder_paths, "cache_helper", None)
+                if helper is not None and hasattr(helper, "cache"):
+                    helper.cache.pop("loras", None)
+            except Exception as e:
+                print(f"⚠️ [MagicPowerLora] 清 loras 目录缓存失败: {e}")
         lora_names = folder_paths.get_filename_list("loras")
         file_mtimes = {}
         for name in lora_names:
@@ -1571,6 +1585,10 @@ async def lora_civitai_url(request):
                     return {"ok": True, "url": url, "model_id": mid, "version_id": vid, "name": row.get("civitai_name") or ""}
             sha256 = _cached_sha256(full) or calculate_sha256(full)
             cv = fetch_civitai_data_by_hash(sha256, strict=True, include_model=False)
+            matched_by_name = False
+            if not isinstance(cv, dict):
+                cv = _civitai_search_version_by_name(full, include_model=False)
+                matched_by_name = isinstance(cv, dict)
             if not isinstance(cv, dict):
                 return {"ok": False, "error": "Civitai 未找到匹配的模型（可能非公开或哈希未收录）"}
             model_id = _normalize_civitai_version_id(cv.get("modelId"))
@@ -1586,6 +1604,7 @@ async def lora_civitai_url(request):
                 "model_id": model_id,
                 "version_id": version_id,
                 "name": cv.get("name") or "",
+                "matched_by": "search" if matched_by_name else "hash",
             }
 
         result = await _run_blocking(_resolve)
@@ -1699,6 +1718,12 @@ async def get_lora_image(request):
         if width:
             data, etag = await _run_blocking(_build_thumbnail, img_path, width)
             if data is not None:
+                inm = request.headers.get("If-None-Match", "")
+                if etag and inm and (inm.strip() == etag or etag in inm):
+                    return web.Response(
+                        status=304,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable", "ETag": etag},
+                    )
                 return web.Response(
                     body=data,
                     content_type="image/webp",
@@ -1711,6 +1736,9 @@ async def get_lora_image(request):
             etag = None
         headers = {"Cache-Control": "public, max-age=86400"}
         if etag:
+            inm = request.headers.get("If-None-Match", "")
+            if inm and (inm.strip() == etag or etag in inm):
+                return web.Response(status=304, headers={**headers, "ETag": etag})
             headers["ETag"] = etag
         return web.FileResponse(img_path, headers=headers)
     except Exception as e:
@@ -2497,6 +2525,36 @@ def _civitai_host():
     return host
 
 
+_CIVITAI_SESS = None
+_CIVITAI_SESS_LOCK = threading.Lock()
+_CIVITAI_HASH_MEM_CACHE = {}
+_CIVITAI_HASH_MEM_TTL = 1800
+_CIVITAI_NAME_NOISE = {
+    "lora", "loras", "lyco", "fp16", "fp8", "bf16", "int8", "int4", "nf4",
+    "safetensors", "ckpt", "pt", "pth", "bin", "gguf", "onnx", "fixed",
+    "pruned", "ema", "emaonly", "vpred", "eps", "rank", "merged", "final",
+}
+
+
+def _civitai_session():
+    """全局共享 keep-alive 连接池，省去重复 DNS + TLS 握手开销。"""
+    global _CIVITAI_SESS
+    if _CIVITAI_SESS is not None:
+        return _CIVITAI_SESS
+    try:
+        import requests
+    except Exception:
+        return None
+    with _CIVITAI_SESS_LOCK:
+        if _CIVITAI_SESS is None:
+            sess = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=0)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _CIVITAI_SESS = sess
+    return _CIVITAI_SESS
+
+
 def _civitai_json_request(url, phase, max_retries, api_delay):
     headers = {'User-Agent': 'Mozilla/5.0 Magic-Assistant/LoRA-Metadata'}
     api_key = _civitai_api_key()
@@ -2507,14 +2565,28 @@ def _civitai_json_request(url, phase, max_retries, api_delay):
         try:
             if api_delay and attempt:
                 time.sleep(api_delay * (2 ** (attempt - 1)))
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
-                if response.status != 200:
-                    raise _CivitaiRequestError(f"获取 Civitai {phase}失败（HTTP {response.status}）", response.status,
-                                               response.getheader("Retry-After"))
-                data = json.loads(response.read().decode("utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError(f"Civitai 返回了无效的{phase}")
-                return data
+            sess = _civitai_session()
+            if sess is not None:
+                resp = sess.get(url, headers=headers, timeout=(6, 25))
+                if resp.status_code != 200:
+                    raise _CivitaiRequestError(
+                        f"获取 Civitai {phase}失败（HTTP {resp.status_code}）",
+                        resp.status_code,
+                        resp.headers.get("Retry-After"),
+                    )
+                data = resp.json()
+            else:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
+                    if response.status != 200:
+                        raise _CivitaiRequestError(
+                            f"获取 Civitai {phase}失败（HTTP {response.status}）",
+                            response.status,
+                            response.getheader("Retry-After"),
+                        )
+                    data = json.loads(response.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Civitai 返回了无效的{phase}")
+            return data
         except urllib.error.HTTPError as e:
             retry_after = e.headers.get("Retry-After") if e.headers else None
             last_error = _CivitaiRequestError(f"获取 Civitai {phase}失败（HTTP {e.code}）", e.code, retry_after)
@@ -2522,11 +2594,104 @@ def _civitai_json_request(url, phase, max_retries, api_delay):
                 break
         except _CivitaiRequestError as e:
             last_error = e
+            if e.status == 429:
+                try:
+                    wait = float(e.retry_after) if e.retry_after else 4.0
+                except (TypeError, ValueError):
+                    wait = 4.0
+                time.sleep(max(1.0, min(wait, 15.0)))
+                continue
             if e.status and e.status < 500:
                 break
         except Exception as e:
-            last_error = _CivitaiRequestError(f"获取 Civitai {phase}失败: {e}")
+            _st = getattr(getattr(e, "response", None), "status_code", None)
+            last_error = _CivitaiRequestError(f"获取 Civitai {phase}失败: {e}", _st)
+            if _st and _st < 500:
+                break
     raise last_error
+
+
+def _civitai_name_query_from_file(path):
+    """从 LoRA 文件名提取适合 Civitai 搜索的词根。"""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    parts = re.split(r"[\s_\-.]+", stem)
+    keep = []
+    for p in parts:
+        low = p.lower()
+        if not p or low in _CIVITAI_NAME_NOISE:
+            continue
+        if re.fullmatch(r"v\d{1,3}|e\d{1,3}|st\d{2,5}|\d{1,6}", low):
+            continue
+        if not any(ch.isalpha() for ch in p):
+            continue
+        keep.append(p)
+    return " ".join(keep) if keep else stem
+
+
+def _civitai_norm_name(value):
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(value or "").lower())
+
+
+def _civitai_search_version_by_name(model_path, include_model=True):
+    """by-hash 查不到时（如本地重打包/改过元数据）按文件名回退搜索 Civitai 同名模型版本。"""
+    try:
+        query = _civitai_name_query_from_file(model_path)
+        if not query or len(query.strip()) < 2:
+            return None
+        url = f"https://{_civitai_host()}/api/v1/models?limit=20&types=LORA&query={urllib.parse.quote(query)}"
+        data = _civitai_json_request(url, "按文件名搜索", 2, 0.2)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    key = _civitai_norm_name(os.path.splitext(os.path.basename(model_path))[0])
+    if len(key) < 4:
+        return None
+    best, best_score = None, 0
+    for item in data.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        mname = _civitai_norm_name(item.get("name"))
+        model_id = _normalize_civitai_version_id(item.get("id"))
+        for version in item.get("modelVersions") or []:
+            if not isinstance(version, dict):
+                continue
+            score = 0
+            vname = _civitai_norm_name(version.get("name"))
+            for f in version.get("files") or []:
+                if not isinstance(f, dict):
+                    continue
+                fname = _civitai_norm_name(os.path.splitext(str(f.get("name") or ""))[0])
+                if not fname or len(fname) < 5:
+                    continue
+                if fname == key:
+                    score += 120
+                elif fname in key or key in fname:
+                    score += 60
+            if mname and mname == key:
+                score += 100
+            elif mname and key.startswith(mname) and len(mname) >= 5:
+                score += 70
+            elif mname and mname in key and len(mname) >= 6:
+                score += 45
+            elif mname and len(os.path.commonprefix([mname, key])) >= 8:
+                score += 25
+            if vname and vname in key:
+                score += 15
+            if score > best_score:
+                cand = dict(version)
+                if model_id and not cand.get("modelId"):
+                    cand["modelId"] = model_id
+                if include_model:
+                    cand["model"] = {
+                        k: item.get(k)
+                        for k in ("id", "name", "type", "nsfw", "tags", "description", "creator", "stats")
+                    }
+                best, best_score = cand, score
+    if best and best_score >= 100:
+        best["_matched_by"] = "search"
+        return best
+    return None
 
 
 def fetch_civitai_data_by_hash(hash_string, max_retries=3, api_delay=0.2, strict=False, include_model=True):
@@ -2534,6 +2699,12 @@ def fetch_civitai_data_by_hash(hash_string, max_retries=3, api_delay=0.2, strict
     hnorm = (hash_string or "").strip()
     if not hnorm:
         return None
+    ckey = (hnorm.lower(), bool(include_model))
+    now = time.time()
+    cached = _CIVITAI_HASH_MEM_CACHE.get(ckey)
+    if cached and (now - cached[0]) < _CIVITAI_HASH_MEM_TTL:
+        payload = cached[1]
+        return None if payload is None else json.loads(json.dumps(payload))
     try:
         data = _civitai_json_request(f"https://{_civitai_host()}/api/v1/model-versions/by-hash/{hnorm.upper()}",
                                      "模型版本", max_retries, api_delay)
@@ -2541,11 +2712,13 @@ def fetch_civitai_data_by_hash(hash_string, max_retries=3, api_delay=0.2, strict
             raise _CivitaiRequestError("Civitai 返回了无效的模型版本信息")
     except _CivitaiRequestError as e:
         if e.status == 404:
+            _CIVITAI_HASH_MEM_CACHE[ckey] = (now, None)
             return None
         if strict:
             raise
         return None
     if not include_model:
+        _CIVITAI_HASH_MEM_CACHE[ckey] = (now, json.loads(json.dumps(data)))
         return data
     try:
         model = _civitai_json_request(f"https://{_civitai_host()}/api/v1/models/{data['modelId']}",
@@ -2559,6 +2732,8 @@ def fetch_civitai_data_by_hash(hash_string, max_retries=3, api_delay=0.2, strict
         if e.stop_queue:
             data["_stop_queue"] = True
             data["_retry_after"] = e.retry_after
+    if not data.get("_model_error"):
+        _CIVITAI_HASH_MEM_CACHE[ckey] = (now, json.loads(json.dumps(data)))
     return data
 
 
@@ -3106,6 +3281,8 @@ def _fetch_lora_metadata_locked(lora_path, options, save_path_mode, overwrite, u
         if civitai_data is None:
             row = _lm_db_row(lora_path) or {}
             civitai_data = _fetch_civitai_by_version(row.get("civitai_id"), include_model=True)
+        if civitai_data is None:
+            civitai_data = _civitai_search_version_by_name(lora_path, include_model=True)
         if civitai_data is not None and not isinstance(civitai_data, dict):
             raise _MetadataSourceError("来源模型版本响应格式异常")
         if civitai_data is not None and (((_normalize_civitai_version_id(civitai_data.get("id")) or 0) <= 0)
@@ -3514,3 +3691,264 @@ async def delete_lora_complete(request):
     except Exception as e:
         print(f"删除LoRA文件时出错: {e}")
         return web.json_response({"status": "error", "message": f"服务器内部错误: {e}"}, status=500)
+
+
+@PromptServer.instance.routes.post("/ma/lora/upload_preview")
+async def upload_lora_preview(request):
+    """接收原始图片字节，保存为 LoRA 同目录预览图，并同步给 Lora-Manager。"""
+    try:
+        lora_name = str(request.query.get("name") or "").strip()
+        if not lora_name:
+            return web.json_response({"status": "error", "message": "缺少 name 参数"}, status=400)
+        lora_path = folder_paths.get_full_path("loras", lora_name)
+        if not lora_path or not os.path.isfile(lora_path):
+            return web.json_response({"status": "error", "message": f"LoRA文件未找到: {lora_name}"}, status=404)
+        raw = await request.read()
+        if not raw:
+            return web.json_response({"status": "error", "message": "图片内容为空"}, status=400)
+        if len(raw) > 20 * 1024 * 1024:
+            return web.json_response({"status": "error", "message": "图片不能超过 20MB"}, status=413)
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                fmt = str(im.format or "").upper()
+                im.verify()
+        except Exception:
+            return web.json_response({"status": "error", "message": "不是可识别的图片文件"}, status=400)
+        ext = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(fmt)
+        if not ext:
+            return web.json_response({"status": "error", "message": "仅支持 PNG / JPG / WEBP"}, status=400)
+
+        def _save_preview():
+            lora_dir = os.path.dirname(lora_path)
+            stem = os.path.splitext(os.path.basename(lora_path))[0]
+            destination = os.path.join(lora_dir, stem + ext)
+            fd, temp_path = tempfile.mkstemp(prefix=".mpl-preview-", suffix=ext, dir=lora_dir)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                for old_ext in _LORA_PREVIEW_SUFFIXES:
+                    old_path = os.path.join(lora_dir, stem + old_ext)
+                    if os.path.isfile(old_path) and os.path.normcase(old_path) != os.path.normcase(destination):
+                        try:
+                            os.remove(old_path)
+                        except OSError:
+                            pass
+                os.replace(temp_path, destination)
+            finally:
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+            try:
+                lm_sidecar.write(lora_path, preview=destination)
+                _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
+            except Exception as e:
+                print(f"⚠️ [MagicPowerLora] 保存预览图 sidecar 失败: {e}")
+            try:
+                _lm_push_preview(lora_path, destination)
+            except Exception as e:
+                print(f"⚠️ [MagicPowerLora] 同步预览图到 Lora-Manager 失败: {e}")
+            _META_INVENTORY_CACHE.clear()
+            return destination
+
+        destination = await _run_blocking(_save_preview)
+        return web.json_response({"status": "success", "message": "预览图已更新", "preview": destination})
+    except Exception as e:
+        return web.json_response({"status": "error", "message": f"上传预览图失败: {e}"}, status=500)
+
+
+# --- 出图 / 工作流元数据提取（供「导入 LORA 串」拖图解析与提示词/采样参数查看）---
+_EXIF_TEXT_TAGS = (0x9286, 0x010E, 0x010F, 0x0110, 0x0131, 0x9C9C, 0x9C9E)
+
+
+def _exif_user_comment_text(val) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if not isinstance(val, (bytes, bytearray)):
+        return str(val or "").strip()
+    body = bytes(val)
+    if body[:8] == b"UNICODE\x00":
+        body = body[8:]
+        for enc in ("utf-16-be", "utf-16-le", "utf-8"):
+            try:
+                text = body.decode(enc, "ignore")
+                if text.strip():
+                    return text.strip()
+            except Exception:
+                continue
+        return ""
+    if body[:8] == b"ASCII\x00\x00\x00":
+        body = body[8:]
+    try:
+        return body.decode("utf-8", "ignore").strip()
+    except Exception:
+        return ""
+
+
+def _png_ztxt_texts(raw: bytes) -> dict:
+    """直接扫描 PNG chunk，兜底提取 zTXt / tEXt（兼容 Pillow 不暴露 zTXt 压缩块的情况）。"""
+    out = {}
+    try:
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return out
+        off = 8
+        while off + 12 <= len(raw):
+            ln = struct.unpack(">I", raw[off:off + 4])[0]
+            typ = raw[off + 4:off + 8]
+            if ln > len(raw) - off - 12:
+                break
+            body = raw[off + 8:off + 8 + ln]
+            if typ == b"zTXt":
+                nul = body.find(b"\x00")
+                if nul > 0:
+                    key = body[:nul].decode("latin-1", "ignore")
+                    comp = body[nul + 1:nul + 2]
+                    if comp == b"\x00":
+                        try:
+                            val = zlib.decompress(body[nul + 2:]).decode("utf-8", "ignore")
+                            if val.strip():
+                                out.setdefault(key, val)
+                        except Exception:
+                            pass
+            elif typ == b"tEXt":
+                nul = body.find(b"\x00")
+                if nul > 0:
+                    key = body[:nul].decode("latin-1", "ignore")
+                    val = body[nul + 1:].decode("utf-8", "ignore")
+                    if val.strip():
+                        out.setdefault(key, val)
+            elif typ == b"IEND":
+                break
+            off += 12 + ln
+    except Exception:
+        pass
+    return out
+
+
+def _image_metadata_texts(raw: bytes) -> dict:
+    """从图片二进制提取生成参数：PNG tEXt/iTXt/zTXt 与 JPEG/WebP EXIF（含 Exif 子 IFD 与 Civitai-Saver 标签）。"""
+    texts = {}
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        for k, v in _png_ztxt_texts(raw).items():
+            texts.setdefault(k, v)
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            info = getattr(im, "info", None) or {}
+            for key in ("prompt", "workflow", "parameters", "Comment", "comment"):
+                val = info.get(key)
+                if isinstance(val, str) and val.strip():
+                    texts.setdefault(key, val)
+            exif_bytes = info.get("exif") or info.get("EXIF")
+            tags = {}
+            if isinstance(exif_bytes, bytes) and exif_bytes:
+                try:
+                    exif_obj = Image.Exif()
+                    exif_obj.load(exif_bytes)
+                    tags = dict(exif_obj)
+                    try:
+                        tags.update(exif_obj.get_ifd(0x8769) or {})
+                    except Exception:
+                        pass
+                except Exception:
+                    tags = {}
+            else:
+                try:
+                    exif_obj = im.getexif()
+                    tags = dict(exif_obj)
+                    try:
+                        tags.update(exif_obj.get_ifd(0x8769) or {})
+                    except Exception:
+                        pass
+                except Exception:
+                    tags = {}
+            # 兼容 Civitai-Saver 写入 JPEG/WebP 第 0 层 IFD 的 "prompt:{...}" / "workflow:{...}"
+            for _val in tags.values():
+                _s = (
+                    _val.decode("utf-8", "ignore")
+                    if isinstance(_val, (bytes, bytearray))
+                    else str(_val)
+                ).strip()
+                for _prefix in ("prompt:", "workflow:"):
+                    if _s.startswith(_prefix) and _s[len(_prefix):].strip().startswith("{"):
+                        texts.setdefault(_prefix[:-1], _s[len(_prefix):].strip())
+            for tag in _EXIF_TEXT_TAGS:
+                val = tags.get(tag)
+                if val is None:
+                    continue
+                text = (
+                    _exif_user_comment_text(val)
+                    if tag == 0x9286
+                    else (
+                        val.decode("utf-8", "ignore").strip()
+                        if isinstance(val, (bytes, bytearray))
+                        else str(val).strip()
+                    )
+                )
+                if not text:
+                    continue
+                low = text.lower()
+                if "<lora:" in low or text.lstrip().startswith("{") or "steps" in low or "hashes" in low:
+                    texts.setdefault("prompt" if text.lstrip().startswith("{") else "parameters", text)
+    except Exception as e:
+        print(f"⚠️ [MagicPowerLora] 读取图片元数据失败: {e}")
+    return texts
+
+
+@PromptServer.instance.routes.post("/ma/lora/string/media_meta")
+async def lora_string_media_meta(request):
+    """只读提取图片里的生成参数（PNG 文本块 / JPEG-WebP EXIF），供前端解析 LoRA 串、提示词与采样参数。"""
+    try:
+        raw = await request.read()
+        if not raw:
+            return web.json_response({"success": False, "error": "文件内容为空"}, status=400)
+        if len(raw) > 40 * 1024 * 1024:
+            return web.json_response({"success": False, "error": "文件超过 40MB"}, status=413)
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                fmt = str(im.format or "").upper()
+                im.verify()
+        except Exception:
+            return web.json_response({"success": False, "error": "不是可识别的图片"}, status=400)
+        texts = await _run_blocking(_image_metadata_texts, raw)
+        if not texts:
+            return web.json_response(
+                {
+                    "success": False,
+                    "format": fmt,
+                    "error": "这张图里没有生成参数（可能被清理过元数据，或不是 ComfyUI / WebUI 出的图）",
+                },
+                status=200,
+            )
+        return web.json_response(
+            {
+                "success": True,
+                "format": fmt,
+                "prompt": texts.get("prompt", ""),
+                "workflow": texts.get("workflow", ""),
+                "parameters": texts.get("parameters", ""),
+            }
+        )
+    except Exception as e:
+        return web.json_response({"success": False, "error": f"读取失败: {e}"}, status=500)
+
+
+@PromptServer.instance.routes.post("/ma/system/open_url")
+async def ma_system_open_url(request):
+    """使用系统默认浏览器打开白名单内的模型站链接（仅放行 http/https 与可信域名）。"""
+    try:
+        body = await request.json()
+        url = str((body or {}).get("url", "")).strip()
+        parsed = urllib.parse.urlparse(url)
+        allowed = {
+            "civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red",
+            "www.modelscope.cn", "modelscope.cn", "www.modelscope.ai", "modelscope.ai",
+            "huggingface.co", "www.huggingface.co", "civarchive.com", "www.civarchive.com",
+            "civitaiarchive.com", "www.civitaiarchive.com",
+        }
+        if parsed.scheme not in ("http", "https") or parsed.hostname not in allowed:
+            return web.json_response({"success": False, "error": "不允许的链接地址"}, status=400)
+        ok = await _run_blocking(lambda: webbrowser.open(url, new=2))
+        return web.json_response({"success": bool(ok)})
+    except Exception as e:
+        return web.json_response({"success": False, "error": str(e)}, status=500)

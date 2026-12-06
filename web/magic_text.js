@@ -3318,15 +3318,17 @@ function magicNormEnHint(x) {
 
 /**
  * Tag 预览区：词库 /ma/prompt_autocomplete/batch 写入 cnHintCache 后，仍无中文（未缓存或空串）的核心 tag。
- * 返回去重后的「核心英文串」列表（与 batch 的 query 同语义），可一次性 POST /ma/translate_tags_llm。
+ * 支持直接传入当前完整 tag 模型数组（含已隐藏的芯片）或 textarea，返回去重后的「核心英文串」列表。
  */
-function magicCollectTagsMissingCnHint(textarea, cnHintCache) {
-    if (!textarea || !cnHintCache) return [];
-    const tags = parseMagicPromptTags(textarea.value);
+function magicCollectTagsMissingCnHint(textareaOrTags, cnHintCache) {
+    if (!textareaOrTags || !cnHintCache) return [];
+    const tags = Array.isArray(textareaOrTags)
+        ? textareaOrTags
+        : parseMagicPromptTags(textareaOrTags.value);
     const ordered = [];
     const seen = new Set();
     for (const t of tags) {
-        if (t.isNewline || !(t.text || "").trim()) continue;
+        if (!t || t.isNewline || !(t.text || "").trim()) continue;
         const coreRaw = magicCoreTagForCnLookup(t.text);
         const coreKey = magicNormEnHint(coreRaw);
         if (!coreKey) continue;
@@ -3340,14 +3342,16 @@ function magicCollectTagsMissingCnHint(textarea, cnHintCache) {
     return ordered;
 }
 
-/** 强制 LLM 翻译：收集当前提示词内全部可译 tag（去重），与是否已有中文无关 */
-function magicCollectAllTagsForLlmTranslate(textarea) {
-    if (!textarea) return [];
-    const tags = parseMagicPromptTags(textarea.value);
+/** 强制 LLM 翻译：收集当前预览区全部可译 tag（去重，含隐藏芯片），与是否已有中文无关 */
+function magicCollectAllTagsForLlmTranslate(textareaOrTags) {
+    if (!textareaOrTags) return [];
+    const tags = Array.isArray(textareaOrTags)
+        ? textareaOrTags
+        : parseMagicPromptTags(textareaOrTags.value);
     const ordered = [];
     const seen = new Set();
     for (const t of tags) {
-        if (t.isNewline || !(t.text || "").trim()) continue;
+        if (!t || t.isNewline || !(t.text || "").trim()) continue;
         const coreRaw = magicCoreTagForCnLookup(t.text);
         const coreKey = magicNormEnHint(coreRaw);
         if (!coreKey) continue;
@@ -3362,7 +3366,7 @@ function magicCollectAllTagsForLlmTranslate(textarea) {
  * 单行输入框译稿写入 cnHintCache：与后端 seed 规则一致。
  * 仅一段英文 → 整段原文作释义；多段英文须与中文段数一致才逐段写入，否则跳过（避免整句中文贴到每个 tag）。
  */
-function magicSeedCnHintFromTranslateLine(sourceZh, enLine, cnHintCache) {
+function magicSeedCnHintFromTranslateLine(sourceZh, enLine, cnHintCache, pinnedKeys) {
     if (!cnHintCache || sourceZh == null || enLine == null) return 0;
     const zh = String(sourceZh).trim();
     const line = String(enLine).trim();
@@ -3381,6 +3385,7 @@ function magicSeedCnHintFromTranslateLine(sourceZh, enLine, cnHintCache) {
         const key = magicNormEnHint(magicCoreTagForCnLookup(enParts[0]));
         if (!key) return 0;
         cnHintCache.set(key, zh.slice(0, cnMax));
+        if (pinnedKeys) pinnedKeys.add(key);
         return 1;
     }
     if (zhParts.length === enParts.length) {
@@ -3389,6 +3394,7 @@ function magicSeedCnHintFromTranslateLine(sourceZh, enLine, cnHintCache) {
             const key = magicNormEnHint(magicCoreTagForCnLookup(enParts[i]));
             if (!key) continue;
             cnHintCache.set(key, cn);
+            if (pinnedKeys) pinnedKeys.add(key);
             n += 1;
         }
     }
@@ -3397,24 +3403,38 @@ function magicSeedCnHintFromTranslateLine(sourceZh, enLine, cnHintCache) {
 
 /**
  * 将 LLM 返回的 { tag, cn }[] 写入 cnHintCache（键与 batch 一致：magicNormEnHint(magicCoreTagForCnLookup(·))）。
+ * 仅写入非空中文，绝不用空串覆写已有的有效翻译；返回成功写入的非空条数。
  */
-function magicApplyLlmTagTranslationsToCnCache(uniqueOrderedTags, items, cnHintCache) {
-    if (!cnHintCache || !Array.isArray(items)) return;
+function magicApplyLlmTagTranslationsToCnCache(uniqueOrderedTags, items, cnHintCache, pinnedKeys) {
+    if (!cnHintCache || !Array.isArray(items)) return 0;
+    let applied = 0;
+    const matchedKeys = new Set();
+    // 1) 优先按 item.tag 精确归一化匹配
+    for (const it of items) {
+        if (!it) continue;
+        const cn = String(it.cn || "").trim();
+        if (!cn) continue;
+        const key = magicNormEnHint(magicCoreTagForCnLookup(it.tag));
+        if (!key) continue;
+        cnHintCache.set(key, cn);
+        if (pinnedKeys) pinnedKeys.add(key);
+        matchedKeys.add(key);
+        applied += 1;
+    }
+    // 2) 若条数一致，对仍未匹配的下标按位置兜底写入
     if (uniqueOrderedTags.length && items.length === uniqueOrderedTags.length) {
         for (let i = 0; i < items.length; i++) {
             const key = magicNormEnHint(magicCoreTagForCnLookup(uniqueOrderedTags[i]));
-            if (!key) continue;
+            if (!key || matchedKeys.has(key)) continue;
             const cn = String((items[i] && items[i].cn) || "").trim();
+            if (!cn) continue;
             cnHintCache.set(key, cn);
+            if (pinnedKeys) pinnedKeys.add(key);
+            matchedKeys.add(key);
+            applied += 1;
         }
-        return;
     }
-    for (const it of items) {
-        if (!it) continue;
-        const key = magicNormEnHint(magicCoreTagForCnLookup(it.tag));
-        if (!key) continue;
-        cnHintCache.set(key, String(it.cn || "").trim());
-    }
+    return applied;
 }
 
 /** 与 batch 一致：按 _ 拆成 token，避免 v 误命中 very_aesthetic 首字符 */
@@ -5939,6 +5959,8 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
         window.addEventListener("resize", onScrollReposition, { signal: tagFloatScrollAc.signal });
 
         const cnHintCache = new Map();
+        const llmPinnedCnKeys = new Set();
+        shell._magicPendingCnBatchPromise = null;
         shell._magicRebuildPreserveIdx = null;
         shell._magicChipToolbarPinnedIndex = null;
 
@@ -6040,12 +6062,26 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
                         if (j.status !== "success") {
                             throw new Error(j.message || `HTTP ${r.status}`);
                         }
-                        magicApplyLlmTagTranslationsToCnCache([coreRaw], j.items || [], cnHintCache);
+                        magicApplyLlmTagTranslationsToCnCache([coreRaw], j.items || [], cnHintCache, llmPinnedCnKeys);
                         const cn = (cnHintCache.has(coreKey) && cnHintCache.get(coreKey)) || "";
                         const fromItem =
                             j.items && j.items[0] && String(j.items[0].cn || "").trim();
                         const line = String((cn && cn.trim()) || fromItem || "").trim();
-                        if (sub && sub.isConnected) sub.textContent = line || "—";
+                        if (line) {
+                            cnHintCache.set(coreKey, line);
+                            llmPinnedCnKeys.add(coreKey);
+                        }
+                        // 同步更新当前预览区所有同 coreKey 的芯片（兼容重复 tag 或重建后的芯片）
+                        let updatedAny = false;
+                        if (tagChipsRow && tagChipsRow.isConnected) {
+                            tagChipsRow.querySelectorAll("[data-magic-cn-hint='1']").forEach((el) => {
+                                if (el.dataset.magicCnCoreKey === coreKey) {
+                                    el.textContent = line || "—";
+                                    updatedAny = true;
+                                }
+                            });
+                        }
+                        if (!updatedAny && sub && sub.isConnected) sub.textContent = line || "—";
                         const llmBatch =
                             j.llm_batch_size != null ? j.llm_batch_size : null;
                         if (llmBatch === 0 && line) {
@@ -6885,6 +6921,7 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
                 const coreRaw = magicCoreTagForCnLookup(tagItem.text);
                 const coreKey = magicNormEnHint(coreRaw);
                 if (coreKey) {
+                    sub.dataset.magicCnCoreKey = coreKey;
                     if (cnHintCache.has(coreKey)) {
                         sub.textContent = cnHintCache.get(coreKey) || "—";
                     } else {
@@ -6907,13 +6944,20 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
 
             // —— 批量请求缺失的中文提示词（一次查完，不再逐 chip 并发）——
             if (pendingCnHints.length) {
-                // 收集已渲染但未缓存的 coreKey → sub
-                const keyToSub = {};
-                pendingCnHints.forEach(({ coreKey, sub }) => {
-                    keyToSub[coreKey] = sub;
+                // 收集已渲染但未缓存的 coreKey → 所有对应 sub 元素（兼容重复 tag）
+                const keyToSubs = new Map();
+                const queries = [];
+                pendingCnHints.forEach(({ coreRaw, coreKey, sub }) => {
+                    let list = keyToSubs.get(coreKey);
+                    if (!list) {
+                        list = [];
+                        keyToSubs.set(coreKey, list);
+                        // 与 LLM 翻译上限保持一致（200 字符），避免长句 tag 截断导致 key 失配
+                        queries.push(String(coreRaw).slice(0, 200));
+                    }
+                    list.push(sub);
                 });
-                const queries = pendingCnHints.map((p) => p.coreRaw.slice(0, 80));
-                (async () => {
+                const batchPromise = (async () => {
                     try {
                         const res = await fetch(api.apiURL("/ma/prompt_autocomplete/batch"), {
                             method: "POST",
@@ -6924,27 +6968,49 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
                         const data = await res.json();
                         const results = data.results || {};
                         Object.entries(results).forEach(([key, info]) => {
-                            const cn = (info && info.cn) || "";
-                            cnHintCache.set(key, cn);
-                            if (keyToSub[key] && keyToSub[key].isConnected) {
-                                keyToSub[key].textContent = cn || "—";
+                            const cn = String((info && info.cn) || "").trim();
+                            // 竞态防护：若本次会话已有用户主动触发的 LLM 非空译文，绝不被旧 batch 覆盖
+                            const existing = cnHintCache.has(key) ? String(cnHintCache.get(key) || "").trim() : "";
+                            const finalCn = llmPinnedCnKeys.has(key) && existing ? existing : cn;
+                            cnHintCache.set(key, finalCn);
+                            const subs = keyToSubs.get(key);
+                            if (subs) {
+                                subs.forEach((el) => {
+                                    if (el && el.isConnected) el.textContent = finalCn || "—";
+                                });
                             }
                         });
-                        // 没有匹配结果的 key 也缓存为空，避免重复请求
-                        Object.keys(keyToSub).forEach((key) => {
-                            if (!cnHintCache.has(key)) {
+                        // 没有匹配结果的 key 也缓存为空，避免重复请求（但不覆盖已有非空译文）
+                        keyToSubs.forEach((subs, key) => {
+                            const existing = cnHintCache.has(key) ? String(cnHintCache.get(key) || "").trim() : "";
+                            if (!existing) {
                                 cnHintCache.set(key, "");
-                                if (keyToSub[key] && keyToSub[key].isConnected) {
-                                    keyToSub[key].textContent = "—";
-                                }
+                                subs.forEach((el) => {
+                                    if (el && el.isConnected) el.textContent = "—";
+                                });
+                            } else {
+                                subs.forEach((el) => {
+                                    if (el && el.isConnected) el.textContent = existing;
+                                });
                             }
                         });
                     } catch (_) {
-                        Object.keys(keyToSub).forEach((key) => {
-                            cnHintCache.set(key, "");
+                        keyToSubs.forEach((subs, key) => {
+                            if (!cnHintCache.has(key)) {
+                                cnHintCache.set(key, "");
+                            }
+                            const val = cnHintCache.get(key) || "—";
+                            subs.forEach((el) => {
+                                if (el && el.isConnected) el.textContent = val;
+                            });
                         });
+                    } finally {
+                        if (shell._magicPendingCnBatchPromise === batchPromise) {
+                            shell._magicPendingCnBatchPromise = null;
+                        }
                     }
                 })();
+                shell._magicPendingCnBatchPromise = batchPromise;
             }
 
             if (shell._magicChipSelSet && shell._magicChipSelSet.size > 0) {
@@ -7293,7 +7359,7 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
                     }
                     const out = String(j.text || "").trim();
                     if (!out) throw new Error(magicT("模型未返回有效英文"));
-                    magicSeedCnHintFromTranslateLine(val, out, cnHintCache);
+                    magicSeedCnHintFromTranslateLine(val, out, cnHintCache, llmPinnedCnKeys);
                     insertMagicPromptAtCaret(textarea, out, () => {
                         editorText = textarea.value;
                         syncEditorFromTextarea();
@@ -7340,19 +7406,31 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
         translateBtn.addEventListener("click", () => {
             void (async () => {
                 if (translateBtn.disabled) return;
+                const prevLabel = translateBtn.textContent;
+                // 若打开编辑器后的批量词库/缓存查询仍在进行，先等待其落盘到 cnHintCache，避免竞态
+                if (shell._magicPendingCnBatchPromise) {
+                    translateBtn.disabled = true;
+                    try {
+                        await shell._magicPendingCnBatchPromise;
+                    } catch (_) {
+                        /* ignore */
+                    } finally {
+                        translateBtn.disabled = false;
+                    }
+                }
                 const translateMode =
                     (shell._magicEditorSettings && shell._magicEditorSettings.translate_mode) || "normal";
                 const forceTranslate = translateMode === "force";
+                const currentTags = getEditorTags();
                 const toSend = forceTranslate
-                    ? magicCollectAllTagsForLlmTranslate(textarea)
-                    : magicCollectTagsMissingCnHint(textarea, cnHintCache);
+                    ? magicCollectAllTagsForLlmTranslate(currentTags.length ? currentTags : textarea)
+                    : magicCollectTagsMissingCnHint(currentTags.length ? currentTags : textarea, cnHintCache);
                 if (!toSend.length) {
                     showMagicChipToast(
                         forceTranslate ? magicT("当前没有可送 LLM 的 tag") : magicT("✅ 词库已覆盖，无需 AI 翻译"),
                     );
                     return;
                 }
-                const prevLabel = translateBtn.textContent;
                 translateBtn.disabled = true;
                 translateBtn.textContent = magicT("翻译 ") + toSend.length + magicT(" 条…");
                 try {
@@ -7366,15 +7444,22 @@ window.showPromptEditorModal = async function(node, nodeSeed) {
                     if (j.status !== "success") {
                         throw new Error(j.message || `HTTP ${r.status}`);
                     }
-                    magicApplyLlmTagTranslationsToCnCache(toSend, j.items || [], cnHintCache);
+                    const applied = magicApplyLlmTagTranslationsToCnCache(
+                        toSend,
+                        j.items || [],
+                        cnHintCache,
+                        llmPinnedCnKeys,
+                    );
                     updateStatAndChips();
-                    const n = (j.items && j.items.length) || 0;
+                    const n = applied || (j.items && j.items.length) || 0;
+                    const missing = Math.max(0, toSend.length - n);
                     const hits = j.cache_hits || 0;
                     const total = j.cache_total || 0;
                     const cacheLimit =
                         (shell._magicEditorSettings && shell._magicEditorSettings.llm_cache_max) || 150;
                     const llmBatch = j.llm_batch_size != null ? j.llm_batch_size : n;
                     let msg = magicT("✅ 已更新 ") + n + magicT(" 条中文");
+                    if (missing > 0) msg += magicT("（仍有 ") + missing + magicT(" 条未返回）");
                     if (j.profile_used) msg += "（" + j.profile_used + "）";
                     if (j.send_all) {
                         msg += magicT("【强制翻译】本次 LLM ") + llmBatch + magicT(" 条");

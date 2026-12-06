@@ -198,7 +198,73 @@ function mplUpdateClipBadgeUI(el, l) {
 
 // ===== LORA 串解析：兼容 <lora:名称:模型权重:CLIP权重> 格式 + 智能近似匹配 =====
 const MPL_LORA_MATCH_CACHE = new WeakMap();
+const MPL_LORA_FILE_RE = /\.(safetensors|ckpt|pt|pth|bin|gguf|onnx)$/i;
 const MPL_LORA_FAMILY_PREFIX = /^(?:krea[\s._-]*2|k2|anima|sdxl|xl|pony|illustrious|noob(?:ai)?)(?:[\s._-]+|(?=[A-Z]))/i;
+
+// 使用系统默认浏览器打开白名单链接（失败回退 window.open）
+async function mplOpenInDefaultBrowser(url) {
+    const u = String(url || "").trim();
+    if (!u) return;
+    try {
+        const resp = await api.fetchApi("/ma/system/open_url", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: u }),
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.success) return;
+    } catch (_) {}
+    try { window.open(u, "_blank", "noopener,noreferrer"); } catch (_) {}
+}
+
+// 基础模型家族：LoRA 基本不跨家族通用，用于本地近似匹配和缺失候选过滤
+const MPL_FAMILY_RULES = [
+    ["krea2", /(?:^|[\s/._-])krea[\s._-]*2|(?:^|[\s/._-])k2(?:$|[\s/._-])|quan[\s._-]*k2|kroma/],
+    ["anima", /(?:^|[\s/._-])anima(?:$|[\s/._-])/],
+    ["flux", /flux|kontext/],
+    ["sdxl", /sdxl|illustrious|光辉|noob[\s._-]*ai|pony|(?:^|[\s/._-])xl(?:$|[\s/._-])/],
+    ["sd15", /(?:^|[\s/._-])sd[\s._-]*1[._]?5/],
+    ["moss", /(?:^|[\s/._-])moss(?:$|[\s/._-])/],
+    ["qwen", /qwen/],
+    ["hidream", /hidream/],
+    ["chroma", /chroma/],
+    ["wan", /(?:^|[\s/._-])wan(?:2|[\s._-]*(?:video|2\b)|$|[\s/._-])/],
+];
+function mplBaseFamilies(text) {
+    const s = String(text || "").toLowerCase().replace(/\\/g, "/").replace(/[()[\]{}]+/g, " ");
+    const out = new Set();
+    if (!s) return out;
+    MPL_FAMILY_RULES.forEach(([id, re]) => { if (re.test(s)) out.add(id); });
+    return out;
+}
+function mplFamiliesCompatible(target, cand) {
+    if (!target || !target.size || !cand || !cand.size) return true;
+    for (const f of target) if (cand.has(f)) return true;
+    return false;
+}
+function mplFamiliesFromWorkflow(data) {
+    const fams = new Set();
+    if (!data || typeof data !== "object") return fams;
+    const nodes = Array.isArray(data.nodes) ? data.nodes : Object.values(data);
+    (nodes || []).forEach(n => {
+        if (!n || typeof n !== "object") return;
+        const t = String(n.class_type || n.type || "");
+        if (!/(checkpoint|unet|diffusion)/i.test(t)) return;
+        const texts = [];
+        const inputs = n.inputs;
+        if (inputs && typeof inputs === "object") {
+            Object.values(inputs).forEach(v => {
+                if (typeof v === "string") texts.push(v);
+                else if (Array.isArray(v) && typeof v[0] === "string" && !/^\d+$/.test(v[0])) texts.push(v[0]);
+            });
+        }
+        if (Array.isArray(n.widgets_values)) n.widgets_values.forEach(v => { if (typeof v === "string") texts.push(v); });
+        else if (typeof n.widgets_values === "string") texts.push(n.widgets_values);
+        texts.forEach(tx => mplBaseFamilies(tx).forEach(f => fams.add(f)));
+    });
+    return fams;
+}
+
 function mplStripLoraFamilyPrefix(value) {
     let s = String(value || "");
     for (let i = 0; i < 2; i++) {
@@ -210,7 +276,7 @@ function mplStripLoraFamilyPrefix(value) {
 }
 function mplLoraNameVariants(value) {
     const base = String(value || "").replace(/\\/g, "/").split("/").pop()
-        .replace(/\.(safetensors|ckpt|pt|pth|bin|gguf|onnx)$/i, "").trim();
+        .replace(MPL_LORA_FILE_RE, "").trim();
     const trim = (s) => s.replace(/^[\s._-]+|[\s._-]+$/g, "");
     const clean = trim(base);
     const noPrefix = trim(mplStripLoraFamilyPrefix(clean));
@@ -242,53 +308,169 @@ function mplBigramScore(a, b) {
     }
     return (2 * overlap) / (a.total + b.total);
 }
+
+const MPL_LORA_STOP_TOKENS = new Set([
+    "krea", "krea2", "k2", "k1", "lora", "loras", "lyco", "style", "sytle", "styles",
+    "model", "models", "preview", "safetensors", "the", "and", "for", "with", "from",
+    "v1", "v2", "v3", "v4", "c1", "c2", "st", "ep", "epoch", "final", "new", "test", "v10",
+    "ai", "xl", "sd", "hd", "4k", "8k", "2d", "3d", "anime", "detail", "slider",
+]);
+function mplLoraTokens(value) {
+    const base = String(value || "").replace(/\\/g, "/").split("/").pop().replace(MPL_LORA_FILE_RE, "");
+    const raw = (base.toLowerCase().match(/[a-z0-9]+/g) || []);
+    return raw
+        .filter(t => /[a-z]/.test(t))
+        .filter(t => !/^(?:st|c|v|s|ep|iter|step)\d+$/.test(t))
+        .filter(t => t.length >= 3 || (t.length === 2 && /^[a-z]+$/.test(t)))
+        .filter(t => !MPL_LORA_STOP_TOKENS.has(t));
+}
+function mplLoraTokenScore(tokens, compact) {
+    if (!tokens.length || !compact) return { score: 0, hits: 0, tokLen: 0, tokens: [] };
+    const hitTokens = tokens.filter(t => compact.indexOf(t) >= 0);
+    if (!hitTokens.length) return { score: 0, hits: 0, tokLen: 0, tokens: [] };
+    return {
+        score: hitTokens.length / tokens.length,
+        hits: hitTokens.length,
+        tokLen: hitTokens.reduce((m, t) => Math.max(m, t.length), 0),
+        tokens: hitTokens,
+    };
+}
+function mplLoraHeadText(value) {
+    return mplLoraTokens(value).slice(0, 2).join("");
+}
+function mplHexAlias(raw) {
+    const name = String(raw || "").replace(/\\/g, "/").split("/").pop().replace(MPL_LORA_FILE_RE, "");
+    const isCJK = (ch) => {
+        const o = ch.codePointAt(0);
+        return (o >= 0x4e00 && o <= 0x9fff) || (o >= 0x3000 && o <= 0x303f) || (o >= 0xff00 && o <= 0xffef);
+    };
+    const dec = new TextDecoder("utf-8", { fatal: true });
+    const out = [];
+    let i = 0;
+    while (i < name.length) {
+        const seg = name.substr(i, 6);
+        if (/^[0-9A-Fa-f]{6}$/.test(seg)) {
+            try {
+                const bytes = new Uint8Array(3);
+                for (let k = 0; k < 3; k++) bytes[k] = parseInt(seg.substr(k * 2, 2), 16);
+                const ch = dec.decode(bytes);
+                if ([...ch].length === 1 && isCJK(ch)) {
+                    out.push(ch);
+                    i += 6;
+                    continue;
+                }
+            } catch (_) {}
+        }
+        out.push(name[i]);
+        i += 1;
+    }
+    let text = out.join("");
+    if (![...text].some(isCJK)) return "";
+    text = text.replace(/\.[A-Za-z0-9]+$/, "").replace(/[0-9A-Fa-f]{1,6}$/, "");
+    return text.trim();
+}
 function mplLoraFuzzyEntries(list) {
     const cached = MPL_LORA_MATCH_CACHE.get(list);
     if (cached && cached.length === list.length) return cached.entries;
     const entries = list.map(name => ({
         name,
         profiles: mplLoraCompactVariants(name).map(mplBigramProfile),
+        compact: mplLoraCompactVariants(name)[0] || "",
+        head: mplBigramProfile(mplLoraHeadText(name)),
+        fams: mplBaseFamilies(name),
     }));
     MPL_LORA_MATCH_CACHE.set(list, { length: list.length, entries });
     return entries;
 }
-function mplResolveLoraFileName(raw, options) {
-    const wanted = String(raw || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+function mplResolveLoraFileName(raw, options, contextFamilies) {
+    let wanted = String(raw || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    const hexAlias = mplHexAlias(wanted);
+    if (hexAlias) wanted = hexAlias;
     if (!wanted) return { name: "", found: false };
     const list = Array.isArray(options) ? options : (Array.isArray(loraNamesOptionsCache) ? loraNamesOptionsCache : []);
+    const targetFams = mplBaseFamilies(wanted);
+    if (contextFamilies) contextFamilies.forEach(f => targetFams.add(f));
     if (list.length) {
-        const norm = (s) => String(s || "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-        const stripExt = (s) => s.replace(/\.(safetensors|ckpt|pt|pth|bin|gguf|onnx)$/i, "");
-        const wNorm = norm(wanted);
-        const wNoExt = stripExt(wNorm);
-        const exact = list.find(f => norm(f) === wNorm || stripExt(norm(f)) === wNoExt);
+        const norm = (s) => String(s || "").replace(/\\/g, "/").replace(/^\.\//, "")
+            .toLowerCase().replace(MPL_LORA_FILE_RE, "");
+        const target = norm(wanted);
+        const base = target.split("/").pop();
+        const exact = list.find(f => norm(f) === target);
         if (exact) return { name: exact, found: true };
-        const base = wNoExt.split("/").pop();
-        const byBase = list.find(f => stripExt(norm(f).split("/").pop()) === base);
-        if (byBase) return { name: byBase, found: true };
-        const bySuffix = list.find(f => norm(f).endsWith("/" + base));
-        if (bySuffix) return { name: bySuffix, found: true };
+        if (hexAlias) {
+            const inc = list.find(f => norm(f).includes(hexAlias.toLowerCase()));
+            if (inc) return { name: inc, found: true };
+        }
+        const byBaseHits = list.filter(f => norm(f).split("/").pop() === base);
+        if (byBaseHits.length) {
+            const dir = target.includes("/") ? target.slice(0, target.lastIndexOf("/")) : "";
+            const sameDir = dir ? byBaseHits.find(f => {
+                const nf = norm(f);
+                if (!nf.includes("/")) return false;
+                const fdir = nf.slice(0, nf.lastIndexOf("/"));
+                return fdir === dir || fdir.endsWith("/" + dir);
+            }) : null;
+            const famHits = targetFams.size
+                ? byBaseHits.filter(f => mplFamiliesCompatible(targetFams, mplBaseFamilies(f)))
+                : [];
+            const pool = famHits.length ? famHits : byBaseHits;
+            const pick = (sameDir && pool.includes(sameDir) ? sameDir : null)
+                || pool.slice().sort((a, b) => a.length - b.length)[0];
+            return { name: pick, found: true };
+        }
 
         const targetProfiles = mplLoraCompactVariants(wanted).map(mplBigramProfile);
-        let best = null, bestScore = 0;
+        const targetHead = mplBigramProfile(mplLoraHeadText(wanted));
+        const targetTokens = mplLoraTokens(wanted);
+        const CAND_FLOOR = 0.50;
+        const AUTO_FLOOR = 0.83;
+        let best = null;
         const candidates = [];
         for (const entry of mplLoraFuzzyEntries(list)) {
-            let score = 0;
+            if (!mplFamiliesCompatible(targetFams, entry.fams)) continue;
+            let fullBigram = 0;
             for (const a of targetProfiles) {
-                for (const b of entry.profiles) score = Math.max(score, mplBigramScore(a, b));
+                for (const b of entry.profiles) fullBigram = Math.max(fullBigram, mplBigramScore(a, b));
             }
-            if (score >= 0.80) candidates.push({ name: entry.name, score });
-            if (score > bestScore) {
-                bestScore = score;
-                best = entry.name;
+            const headBigram = mplBigramScore(targetHead, entry.head);
+            const bigram = targetHead.total > 0 && entry.head.total > 0
+                ? 0.72 * headBigram + 0.28 * fullBigram
+                : fullBigram;
+            const tok = mplLoraTokenScore(targetTokens, entry.compact);
+            const rec = {
+                name: entry.name,
+                score: Math.max(bigram, tok.score),
+                bigram,
+                hits: tok.hits,
+                tokLen: tok.tokLen,
+                digitHit: tok.tokens.some(t => /[0-9]/.test(t) && t.length >= 3),
+            };
+            if (rec.score < CAND_FLOOR) continue;
+            candidates.push(rec);
+            if (!best || rec.score > best.score
+                || (rec.score === best.score && (rec.hits > best.hits
+                    || (rec.hits === best.hits && (rec.tokLen > best.tokLen
+                        || (rec.tokLen === best.tokLen && rec.bigram > best.bigram)))))) {
+                best = rec;
             }
         }
-        if (best && bestScore >= 0.83) {
+        if (best) {
             const top = candidates
-                .filter(c => c.score >= Math.max(0.80, bestScore - 0.08))
-                .sort((a, b) => b.score - a.score)
-                .slice(0, 5);
-            return { name: best, found: true, fuzzy: true, candidates: top };
+                .slice()
+                .sort((a, b) => b.score - a.score || b.hits - a.hits || b.tokLen - a.tokLen || b.bigram - a.bigram)
+                .filter(c => c.score >= Math.max(CAND_FLOOR, best.score - 0.20))
+                .slice(0, 6)
+                .map(c => ({ name: c.name, score: c.score }));
+            const auto = (best.bigram >= AUTO_FLOOR && best.hits >= 1)
+                || best.bigram >= 0.95
+                || (best.hits >= 2 && best.score >= 0.5)
+                || (best.hits === 1 && best.digitHit && targetTokens.length <= 2);
+            if (auto) {
+                return { name: best.name, found: true, fuzzy: true, candidates: top };
+            }
+            if (best.score >= 0.60) {
+                return { name: wanted, found: false, fuzzy: true, candidates: top };
+            }
         }
     }
     return { name: wanted, found: false };
@@ -333,18 +515,24 @@ function mplChooseLoraMatches(matches) {
                 opt.textContent = `${candidate.name}  （相似度 ${Math.round(candidate.score * 100)}%）`;
                 sel.appendChild(opt);
             });
-            if (entry._matchCandidates?.length) sel.value = entry._matchCandidates[0].name;
+            if (entry._found && entry._matchCandidates?.length) sel.value = entry._matchCandidates[0].name;
+            else if (entry._matchCandidates?.length && entry._matchCandidates[0].score >= 0.72) sel.value = entry._matchCandidates[0].name;
             row.append(raw, sel);
             list.appendChild(row);
             selects.push({ entry, sel });
         });
 
         const row = document.createElement("div");
-        row.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08);";
+        row.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08);flex-wrap:wrap;";
         const cancel = document.createElement("button");
         cancel.type = "button";
         cancel.className = "ma-btn";
         cancel.textContent = "取消";
+        const keepAllBtn = document.createElement("button");
+        keepAllBtn.type = "button";
+        keepAllBtn.className = "ma-btn";
+        keepAllBtn.textContent = "保持原名（不匹配）";
+        keepAllBtn.style.cssText = "color:#fbbf24;border-color:rgba(251,191,36,0.38);";
         const ok = document.createElement("button");
         ok.type = "button";
         ok.className = "ma-btn ma-btn-primary";
@@ -362,6 +550,15 @@ function mplChooseLoraMatches(matches) {
             else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); ok.click(); }
         };
         cancel.onclick = () => finish(false);
+        keepAllBtn.onclick = () => {
+            selects.forEach(({ entry }) => {
+                entry._fuzzy = false;
+                entry._matchCandidates = [];
+                entry.name = entry._rawName;
+                entry._found = false;
+            });
+            finish(true);
+        };
         ok.onclick = () => {
             selects.forEach(({ entry, sel }) => {
                 const chosen = sel.value;
@@ -377,8 +574,7 @@ function mplChooseLoraMatches(matches) {
             });
             finish(true);
         };
-        row.appendChild(cancel);
-        row.appendChild(ok);
+        row.append(cancel, keepAllBtn, ok);
         box.append(head, msg, list, row);
         ["pointerdown", "mousedown", "click", "dblclick", "wheel"].forEach(ev => {
             overlay.addEventListener(ev, (e) => e.stopPropagation(), { passive: ev === "wheel" });
@@ -390,13 +586,13 @@ function mplChooseLoraMatches(matches) {
     });
 }
 
-function mplParseLoraString(text, options) {
+function mplParseLoraString(text, options, families) {
     const src = String(text || "");
     const out = [];
     const pushEntry = (rawName, rawW, rawClip) => {
         const clean = String(rawName || "").trim();
         if (!clean) return;
-        const resolved = mplResolveLoraFileName(clean, options);
+        const resolved = mplResolveLoraFileName(clean, options, families);
         const w = rawW !== undefined && rawW !== "" && Number.isFinite(parseFloat(rawW)) ? mplClampWeight(rawW) : 1.0;
         const hasClip = rawClip !== undefined && rawClip !== "" && Number.isFinite(parseFloat(rawClip));
         const cw = hasClip ? mplClampWeight(rawClip) : w;
@@ -430,6 +626,994 @@ function mplParseLoraString(text, options) {
         });
     }
     return out;
+}
+
+// ---------- 从出图 / 工作流提取 LoRA、提示词与采样参数 ----------
+function mplNumOrNull(value) {
+    if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+    const n = parseFloat(value);
+    return Number.isFinite(n) ? n : null;
+}
+function mplIsRealLoraName(value) {
+    const s = String(value || "").trim();
+    if (!s || s.length > 320) return false;
+    if (/^(none|null|undefined|false|true)$/i.test(s)) return false;
+    if (/^\d+(\.\d+)?$/.test(s)) return false;
+    return true;
+}
+function mplLooksLikePlaceholderLora(name) {
+    const base = String(name || "").replace(/\\/g, "/").split("/").pop().replace(MPL_LORA_FILE_RE, "").trim();
+    return /^-+$/.test(base) || /^-+\s*preview$/i.test(base) || /^preview$/i.test(base);
+}
+function mplLoraSlotOn(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    if (obj.hidden === true || obj.disabled === true || obj.ignored === true) return false;
+    for (const k of ["on", "enabled", "active", "switch", "lora_switch"]) {
+        if (k in obj) {
+            const v = obj[k];
+            if (v === false || v === 0) return false;
+            if (typeof v === "string" && /^(false|0|off|no)$/i.test(v.trim())) return false;
+        }
+    }
+    return true;
+}
+function mplLoraEntryFromObject(obj) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    if (!mplLoraSlotOn(obj)) return null;
+    const raw = obj.lora_name ?? obj.lora ?? obj.name ?? obj.model_name ?? obj.file ?? obj.path;
+    const alts = [obj.display_name, obj.displayName, obj.title, obj.name]
+        .filter(x => typeof x === "string" && x.trim())
+        .map(x => x.trim());
+    let name = typeof raw === "string" ? raw.trim() : "";
+    if ((!name || mplLooksLikePlaceholderLora(name)) && alts.length) {
+        const goodAlt = alts.find(a => mplIsRealLoraName(a) && !mplLooksLikePlaceholderLora(a));
+        if (goodAlt) name = goodAlt;
+    }
+    if (!mplIsRealLoraName(name)) return null;
+    const w = mplNumOrNull(obj.strength_model ?? obj.model_strength ?? obj.weight ?? obj.strength ?? obj.lora_wt);
+    const c = mplNumOrNull(obj.strength_clip ?? obj.clip_strength ?? obj.text_encoder_weight ?? obj.clipWeight ?? obj.strengthTwo);
+    return { name, weight: w, clipWeight: c, alt: alts };
+}
+function mplLoraTagsInText(text) {
+    const out = [];
+    if (typeof text !== "string" || !text) return out;
+    const re = /<lora:([^:>]+)(?::([^:>]+))?(?::([^:>]+))?>/gi;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+        const name = String(m[1] || "").trim();
+        if (!mplIsRealLoraName(name)) continue;
+        out.push({ name, weight: mplNumOrNull(m[2]), clipWeight: mplNumOrNull(m[3]) });
+    }
+    return out;
+}
+function mplLorasFromHashesText(text) {
+    const out = [];
+    if (typeof text !== "string" || !text) return out;
+    const push = (name) => {
+        const n = String(name || "").trim()
+            .replace(/^LORA:/i, "")
+            .replace(/\\\\/g, "\\")
+            .replace(/^["']|["']$/g, "");
+        if (!mplIsRealLoraName(n)) return;
+        out.push({ name: n, weight: 1.0, clipWeight: null });
+    };
+    const jsonMatch = text.match(/Hashes\s*:\s*\{[^{}]*\}/i);
+    if (jsonMatch) {
+        try {
+            const obj = JSON.parse(jsonMatch[0].replace(/^Hashes\s*:\s*/i, ""));
+            Object.keys(obj || {}).forEach((k) => { if (/^LORA:/i.test(k)) push(k); });
+        } catch (_) {}
+    }
+    const legacy = text.match(/Lora hashes\s*:\s*"([^"]*)"/i);
+    if (legacy) {
+        legacy[1].split(/[,;]/).forEach((pair) => {
+            const idx = pair.lastIndexOf(":");
+            push(idx > 0 ? pair.slice(0, idx) : pair);
+        });
+    }
+    return out;
+}
+function mplFixJsonEscapes(s) {
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+        const c = s[i];
+        if (c !== "\\") { out += c; continue; }
+        const nx = s[i + 1];
+        if (nx === undefined) { out += "\\\\"; continue; }
+        if (nx === "\\" || nx === '"' || nx === "/" || nx === "b" || nx === "f" || nx === "n" || nx === "r" || nx === "t") {
+            out += c + nx; i++; continue;
+        }
+        if (nx === "u" && /^[0-9a-fA-F]{4}$/.test(s.substr(i + 2, 4))) { out += c + nx; i++; continue; }
+        out += "\\\\";
+    }
+    return out;
+}
+function mplParseLoose(s) {
+    if (typeof s !== "string" || !s.trim()) return null;
+    try { return JSON.parse(s); } catch (_) {}
+    try { return JSON.parse(mplFixJsonEscapes(s)); } catch (_) {}
+    return null;
+}
+function mplLoraStackEntries(value, sink) {
+    if (typeof value === "string") {
+        const s = value.trim();
+        if (!s.startsWith("[") && !s.startsWith("{")) return;
+        value = mplParseLoose(s);
+        if (!value) return;
+    }
+    if (Array.isArray(value)) {
+        value.forEach((item) => { const e = mplLoraEntryFromObject(item); if (e) sink(e); });
+        return;
+    }
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value.__value__)) mplLoraStackEntries(value.__value__, sink);
+    if (Array.isArray(value.folders)) {
+        value.folders.forEach((folder) => {
+            if (folder && folder.ignored !== true && Array.isArray(folder.loras)) {
+                mplLoraStackEntries(folder.loras, sink);
+            }
+        });
+    }
+    if (Array.isArray(value.loras)) mplLoraStackEntries(value.loras, sink);
+}
+function mplWeilinActiveEntries(node) {
+    const out = [];
+    const seen = new Set();
+    const parsed = [];
+    const wv = node?.widgets_values;
+    const arr = Array.isArray(wv) ? wv : [wv];
+    arr.forEach(v => {
+        if (typeof v === "string" && v.trim()) mplLoraStackEntries(v, (e) => parsed.push(e));
+        else if (v && typeof v === "object") mplLoraStackEntries(v, (e) => parsed.push(e));
+    });
+    parsed.forEach(e => {
+        const k = mplNormalizeLoraName(e.name);
+        if (!k || seen.has(k)) return;
+        seen.add(k);
+        out.push(e);
+    });
+    return out;
+}
+function mplLorasFromApiPrompt(prompt) {
+    const out = [];
+    if (!prompt || typeof prompt !== "object" || Array.isArray(prompt)) return out;
+    const apiReachable = (() => {
+        const byId = new Map();
+        Object.entries(prompt).forEach(([id, n]) => { if (n) byId.set(String(id), n); });
+        const starts = Object.entries(prompt)
+            .filter(([, n]) => n && /sampler|ksampler/i.test(String(n.class_type || "")))
+            .map(([id]) => String(id));
+        if (!starts.length) return null;
+        const seen = new Set();
+        const stack = starts.slice();
+        while (stack.length) {
+            const id = stack.pop();
+            if (seen.has(id)) continue;
+            const n = byId.get(id);
+            if (!n) continue;
+            seen.add(id);
+            Object.values(n.inputs || {}).forEach((v) => {
+                if (Array.isArray(v) && (typeof v[0] === "string" || typeof v[0] === "number") && !seen.has(String(v[0]))) {
+                    stack.push(String(v[0]));
+                }
+            });
+        }
+        return seen;
+    })();
+    for (const [nodeId, node] of Object.entries(prompt)) {
+        if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+        const ct = String(node.class_type || "").toLowerCase();
+        const inputs = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
+        const isLoraNode = ct.includes("lora") && !ct.includes("trigger");
+        if (isLoraNode && apiReachable && !apiReachable.has(String(nodeId)) && !/weilin/i.test(ct)) continue;
+        if (isLoraNode) {
+            ["loras", "lora_stack", "lora_list", "lora串", "lora_data"].forEach((key) => {
+                if (key in inputs) mplLoraStackEntries(inputs[key], (e) => out.push(e));
+            });
+            if ("lora_str" in inputs) {
+                const active = [];
+                mplLoraStackEntries(inputs.lora_str, (e) => active.push(e));
+                if (active.length) active.forEach((e) => out.push(e));
+                else if ("temp_lora_str" in inputs) mplLoraStackEntries(inputs.temp_lora_str, (e) => out.push(e));
+            } else if ("temp_lora_str" in inputs) {
+                mplLoraStackEntries(inputs.temp_lora_str, (e) => out.push(e));
+            }
+            Object.keys(inputs).forEach((key) => {
+                const val = inputs[key];
+                if (/^lora(_\d+)?$/i.test(key) && val && typeof val === "object") {
+                    const e = mplLoraEntryFromObject(val);
+                    if (e) out.push(e);
+                }
+            });
+            const slots = {};
+            Object.keys(inputs).forEach((key) => {
+                const val = inputs[key];
+                const m = /^lora_name(_\d+)?$/i.exec(key);
+                if (m && typeof val === "string") {
+                    if (!mplIsRealLoraName(val)) return;
+                    const sfx = m[1] || "";
+                    const on = inputs["lora_switch" + sfx] != null ? inputs["lora_switch" + sfx]
+                        : inputs["switch" + sfx] != null ? inputs["switch" + sfx] : inputs["enabled" + sfx];
+                    if (on === false || (typeof on === "string" && /^(false|0|off)$/i.test(on.trim()))) return;
+                    out.push({
+                        name: val.trim(),
+                        weight: mplNumOrNull(inputs["strength_model" + sfx]),
+                        clipWeight: mplNumOrNull(inputs["strength_clip" + sfx]),
+                    });
+                    return;
+                }
+                const dm = /^loras?\.(\d+)\.(lora_name|name|strength|strength_model|strength_clip|enabled|on)$/i.exec(key);
+                if (dm) {
+                    slots[dm[1]] = slots[dm[1]] || {};
+                    slots[dm[1]][dm[2].toLowerCase()] = val;
+                }
+            });
+            Object.keys(slots).forEach((idx) => {
+                const e = mplLoraEntryFromObject(slots[idx]);
+                if (e) out.push(e);
+            });
+        }
+        Object.keys(inputs).forEach((key) => {
+            const val = inputs[key];
+            if (typeof val !== "string" || val.indexOf("<lora:") < 0) return;
+            const keyLooksLora = /lora|lyco|wlr/i.test(key);
+            const nodeLooksText = ct.includes("textencode") || ct.includes("prompt") || ct.includes("clip");
+            if (!keyLooksLora && !nodeLooksText) return;
+            mplLoraTagsInText(val).forEach((e) => out.push(e));
+        });
+    }
+    return out;
+}
+function mplWorkflowReachable(wf) {
+    const nodes = Array.isArray(wf && wf.nodes) ? wf.nodes : [];
+    const links = Array.isArray(wf && wf.links) ? wf.links : [];
+    if (!nodes.length || !links.length) return null;
+    const byId = new Map();
+    nodes.forEach((n) => { if (n && n.id != null) byId.set(String(n.id), n); });
+    const incoming = new Map();
+    let validLinks = 0;
+    links.forEach((l) => {
+        if (!Array.isArray(l) || l.length < 5) return;
+        const src = String(l[1]), dst = String(l[3]);
+        if (!incoming.has(dst)) incoming.set(dst, []);
+        incoming.get(dst).push(src);
+        validLinks += 1;
+    });
+    if (!validLinks) return null;
+    const starts = nodes
+        .filter((n) => n && n.id != null && n.mode !== 2 && n.mode !== 4 && /sampler/i.test(String(n.type || "")))
+        .map((n) => String(n.id));
+    if (!starts.length) return null;
+    const seen = new Set();
+    const stack = starts.slice();
+    while (stack.length) {
+        const id = stack.pop();
+        if (seen.has(id)) continue;
+        const node = byId.get(id);
+        if (!node) continue;
+        if (node.mode === 4) {
+            (incoming.get(id) || []).forEach((src) => { if (!seen.has(src)) stack.push(src); });
+            continue;
+        }
+        if (node.mode === 2) continue;
+        seen.add(id);
+        (incoming.get(id) || []).forEach((src) => { if (!seen.has(src)) stack.push(src); });
+    }
+    return seen;
+}
+function mplLorasFromWorkflow(wf) {
+    const out = [];
+    if (!wf || typeof wf !== "object" || !Array.isArray(wf.nodes)) return out;
+    const reachable = mplWorkflowReachable(wf);
+    const looksLikeFile = (s) => MPL_LORA_FILE_RE.test(String(s).trim());
+    const walk = (val) => {
+        if (typeof val === "string") {
+            const s = val.trim();
+            if (s.startsWith("[") || s.startsWith("{")) {
+                const parsed = mplParseLoose(s);
+                if (parsed) { walk(parsed); return; }
+            }
+            mplLoraTagsInText(val).forEach((e) => out.push(e));
+            return;
+        }
+        if (Array.isArray(val)) {
+            for (let i = 0; i < val.length; i++) {
+                const item = val[i];
+                if (item && typeof item === "object") {
+                    if (Array.isArray(item.loras) || Array.isArray(item.folders)) {
+                        mplLoraStackEntries(item, (e) => out.push(e));
+                        continue;
+                    }
+                    const e = mplLoraEntryFromObject(item);
+                    if (e) out.push(e); else walk(item);
+                    continue;
+                }
+                if (typeof item === "string") {
+                    const s = item.trim();
+                    if (s.startsWith("{") || s.startsWith("[")) { walk(item); continue; }
+                }
+                if (typeof item !== "string" || !mplIsRealLoraName(item)) continue;
+                const weight = mplNumOrNull(val[i + 1]);
+                if (!looksLikeFile(item) && weight === null) continue;
+                if (typeof val[i - 1] === "boolean" && val[i - 1] === false) continue;
+                const clip = mplNumOrNull(val[i + 2]);
+                out.push({ name: item.trim(), weight, clipWeight: clip });
+                i += clip !== null ? 2 : weight !== null ? 1 : 0;
+            }
+            return;
+        }
+        if (val && typeof val === "object") Object.values(val).forEach(walk);
+    };
+    wf.nodes.forEach((node) => {
+        if (!node || typeof node !== "object") return;
+        if (node.mode === 2 || node.mode === 4) return;
+        const type = String(node.type || "").toLowerCase();
+        if (!type.includes("lora") || type.includes("trigger")) return;
+        if (/weilin/i.test(type)) {
+            mplWeilinActiveEntries({ widgets_values: node.widgets_values }).forEach((e) => out.push(e));
+            return;
+        }
+        if (reachable && node.id != null && !reachable.has(String(node.id))) return;
+        walk(node.widgets_values);
+    });
+    return out;
+}
+function mplMergeLoraEntries(list, localList, families) {
+    const seen = new Map();
+    (list || []).forEach((e) => {
+        if (!e || !mplIsRealLoraName(e.name)) return;
+        let canonical = String(e.name).trim();
+        if (Array.isArray(localList) && localList.length) {
+            const res = mplResolveLoraFileName(canonical, localList, families);
+            if (res.found && res.name) canonical = res.name;
+            else if (Array.isArray(e.alt)) {
+                for (const a of e.alt) {
+                    const ar = mplResolveLoraFileName(a, localList, families);
+                    if (ar.found && ar.name) { canonical = ar.name; break; }
+                }
+            }
+        }
+        const key = mplNormalizeLoraName(canonical);
+        if (!seen.has(key)) {
+            seen.set(key, { name: canonical, weight: e.weight, clipWeight: e.clipWeight });
+            return;
+        }
+        const cur = seen.get(key);
+        if (cur.weight === null && e.weight !== null) cur.weight = e.weight;
+        if (cur.clipWeight === null && e.clipWeight !== null) cur.clipWeight = e.clipWeight;
+    });
+    return Array.from(seen.values());
+}
+function mplLorasFromJsonText(text, localList, families) {
+    const data = mplParseLoose(String(text || ""));
+    if (!data || typeof data !== "object") return [];
+    const fromApi = mplLorasFromApiPrompt(data);
+    const fromWf = mplLorasFromWorkflow(data);
+    return mplMergeLoraEntries([].concat(fromApi, fromWf), localList, families);
+}
+function mplFormatLoraString(entries) {
+    const fix = (v) => Number(Math.max(-10, Math.min(10, v))).toFixed(2);
+    return (entries || []).map((e) => {
+        const wNum = mplNumOrNull(e.weight);
+        const cNum = mplNumOrNull(e.clipWeight);
+        const weight = wNum === null ? 1 : wNum;
+        const clip = cNum === null ? weight : cNum;
+        const name = String(e.name || "").replace(/[<>:]/g, "").replace(/\\/g, "/").trim();
+        return `<lora:${name}:${fix(weight)}:${fix(clip)}>`;
+    }).join(" ");
+}
+
+// ---------- 提示词 & 采样参数抓取（从图片/工作流元数据提取，只读预览与复制） ----------
+function mplMetaParseJson(text) {
+    if (!text) return null;
+    try { return JSON.parse(text); } catch (_) {
+        try { return JSON.parse(String(text).replace(/\bNaN\b/g, "null")); } catch (_2) { return null; }
+    }
+}
+function _mplIsSamplerClass(ct) {
+    ct = String(ct || "");
+    return /KSampler|SamplerCustom/i.test(ct) && !/config|select|schedul|samplerpic/i.test(ct);
+}
+const _MPL_PARAM_KEYS = {
+    seed: "Seed", noise_seed: "Noise Seed", steps: "步数", cfg: "CFG",
+    denoise: "重绘幅度", sampler_name: "采样器", scheduler: "调度器",
+    guidance: "Guidance", start_at_step: "起始步", end_at_step: "结束步", add_noise: "加噪",
+};
+function _mplScalar(v) { return v !== null && v !== undefined && typeof v !== "object"; }
+function _mplNodeByLink(g, lk, seen, depth) {
+    if (!g || !Array.isArray(lk) || lk.length < 1) return null;
+    depth = depth || 0; seen = seen || {};
+    const id = String(lk[0]);
+    if (seen[id] || depth > 8) return null;
+    seen[id] = 1;
+    return g[id] || null;
+}
+function _mplFollowScalar(g, lk, depth, seen) {
+    const n = _mplNodeByLink(g, lk, seen, depth);
+    if (!n) return null;
+    const ins = n.inputs || {};
+    if (String(n.class_type || "") === "Reroute") {
+        for (const k in ins) {
+            if (Array.isArray(ins[k])) {
+                const r = _mplFollowScalar(g, ins[k], (depth || 0) + 1, seen);
+                if (r !== null) return r;
+            }
+        }
+        return null;
+    }
+    for (const k of ["value", "text", "number", "string_", "seed", "noise_seed"]) {
+        if (typeof ins[k] === "string" || typeof ins[k] === "number" || typeof ins[k] === "boolean") return ins[k];
+    }
+    for (const k in ins) { if (_mplScalar(ins[k])) return ins[k]; }
+    return null;
+}
+function _mplModelNameFromLink(g, lk, depth) {
+    let n = _mplNodeByLink(g, lk, {}, depth || 0);
+    let hops = 0;
+    while (n && hops < 10) {
+        const ins = n.inputs || {};
+        const key = ["ckpt_name", "unet_name"].find(k => typeof ins[k] === "string" && ins[k]);
+        if (key) return String(ins[key]);
+        let next = null;
+        for (const k of ["model", "base_model", "unet_model", "pipe_model"]) {
+            if (Array.isArray(ins[k])) { next = ins[k]; break; }
+        }
+        if (!next) {
+            const links = Object.keys(ins).filter(k => Array.isArray(ins[k]));
+            if (links.length === 1) next = ins[links[0]];
+        }
+        if (!next) return null;
+        n = _mplNodeByLink(g, next, {}, (depth || 0) + hops + 1);
+        hops++;
+    }
+    return null;
+}
+function mplSampleParamsFromPrompt(promptText) {
+    const g = mplMetaParseJson(promptText);
+    if (!g || typeof g !== "object") return null;
+    const segments = [];
+    for (const id in g) {
+        const n = g[id];
+        if (!n || typeof n !== "object" || !_mplIsSamplerClass(n.class_type)) continue;
+        const ct = String(n.class_type || "");
+        const ins = n.inputs || {};
+        const rows = [];
+        for (const k in ins) {
+            if (_MPL_PARAM_KEYS[k] && _mplScalar(ins[k])) {
+                rows.push({ k, label: _MPL_PARAM_KEYS[k], v: String(ins[k]), src: ct });
+            }
+        }
+        for (const k in ins) {
+            if (!Array.isArray(ins[k])) continue;
+            if (/^model$/.test(k)) {
+                const nm = _mplModelNameFromLink(g, ins[k], 1);
+                if (nm) rows.push({ k: "_model", label: "模型", v: nm, src: "连线追源" });
+                continue;
+            }
+            if (/clip|vae|latent|image|positive|negative|control/i.test(k)) continue;
+            const up = _mplNodeByLink(g, ins[k], {}, 0);
+            if (!up) continue;
+            const uct = String(up.class_type || "");
+            const uins = up.inputs || {};
+            let got = false;
+            for (const k2 in uins) {
+                if (_MPL_PARAM_KEYS[k2] && _mplScalar(uins[k2])) {
+                    rows.push({ k: k2, label: _MPL_PARAM_KEYS[k2], v: String(uins[k2]), src: uct });
+                    got = true;
+                }
+            }
+            if (!got) {
+                const v = _mplFollowScalar(g, ins[k], 1, {});
+                if (v !== null) rows.push({ k, label: _MPL_PARAM_KEYS[k] || k, v: String(v), src: uct });
+            }
+        }
+        if (!rows.length) continue;
+        const seen = {};
+        const dedup = [];
+        for (const r of rows) {
+            const key = r.k + "\u0001" + r.label;
+            if (!seen[key]) { seen[key] = 1; dedup.push(r); }
+        }
+        segments.push({ id: String(id), type: ct, rows: dedup });
+    }
+    return segments.length ? segments : null;
+}
+function mplPromptsFromPrompt(promptText) {
+    const g = mplMetaParseJson(promptText);
+    if (!g || typeof g !== "object") return null;
+    const L = (v) => (Array.isArray(v) && v.length >= 1) ? String(v[0]) : null;
+    const PLAIN_FIRST = ["k2ed_提示词", "k2ed_prompt", "base_prompt", "positive", "text", "value", "string", "prompt_text", "positive_text"];
+    const textOf = (id, seen, depth) => {
+        if (!id || seen[id] || depth > 14) return null;
+        seen[id] = 1;
+        const n = g[id];
+        if (!n) return null;
+        const ins = n.inputs || {};
+        const ct = String(n.class_type || "");
+        if (ct === "StringConcatenate") {
+            const a = Array.isArray(ins.string_a) ? textOf(L(ins.string_a), seen, depth + 1)
+                : (typeof ins.string_a === "string" ? ins.string_a : null);
+            const b = Array.isArray(ins.string_b) ? textOf(L(ins.string_b), seen, depth + 1)
+                : (typeof ins.string_b === "string" ? ins.string_b : null);
+            const d = _mplScalar(ins.delimiter) ? String(ins.delimiter) : "";
+            const parts = [];
+            if (a && a.trim()) parts.push(a.trim());
+            if (b && b.trim()) parts.push(b.trim());
+            return parts.length ? parts.join(d) : null;
+        }
+        if (/ConditioningZeroOut/i.test(ct)) return null;
+        for (const k of PLAIN_FIRST) {
+            if (typeof ins[k] === "string" && ins[k].trim()) {
+                if (/^\s*<lora:/i.test(ins[k])) continue;
+                return ins[k];
+            }
+        }
+        const linkKeys = Object.keys(ins).filter(k => Array.isArray(ins[k]));
+        linkKeys.sort((a, b) => ((/text|prompt|cond|string/i.test(b) ? 1 : 0) - (/text|prompt|cond|string/i.test(a) ? 1 : 0)));
+        for (const k of linkKeys) {
+            const r = textOf(L(ins[k]), seen, depth + 1);
+            if (r) return r;
+        }
+        return null;
+    };
+    const pos = [], neg = [];
+    let negZero = false;
+    for (const id in g) {
+        const n = g[id];
+        if (!n || !_mplIsSamplerClass(n.class_type)) continue;
+        const ins = n.inputs || {};
+        if (!Array.isArray(ins.positive) && !Array.isArray(ins.negative)) continue;
+        if (Array.isArray(ins.positive)) {
+            const t = textOf(String(ins.positive[0]), {}, 0);
+            if (t && t.trim() && !pos.includes(t.trim())) pos.push(t.trim());
+        }
+        if (Array.isArray(ins.negative)) {
+            const upNeg = _mplNodeByLink(g, ins.negative, {}, 0);
+            if (upNeg && /ConditioningZeroOut/i.test(String(upNeg.class_type || ""))) negZero = true;
+            const t = textOf(String(ins.negative[0]), {}, 0);
+            if (t && t.trim() && !neg.includes(t.trim())) neg.push(t.trim());
+        }
+    }
+    if (!pos.length && !neg.length && !negZero) return null;
+    return { positive: pos.join("\n\n"), negative: neg.join("\n\n"), negZero: negZero && !neg.length };
+}
+function mplPromptsFromParameters(text) {
+    const s = String(text || "");
+    if (!s) return null;
+    let pos = s, neg = "";
+    const ni = s.search(/^Negative prompt:/im);
+    if (ni >= 0) {
+        pos = s.slice(0, ni).trim();
+        let rest = s.slice(ni + "Negative prompt:".length).trim();
+        const si = rest.search(/^Steps:/im);
+        if (si >= 0) rest = rest.slice(0, si).trim();
+        neg = rest;
+    } else {
+        const si = s.search(/^Steps:/im);
+        if (si >= 0) pos = s.slice(0, si).trim();
+    }
+    if (!pos && !neg) return null;
+    return { positive: pos, negative: neg };
+}
+function mplPromptsFromWorkflowGraph(wf) {
+    const nodes = Array.isArray(wf && wf.nodes) ? wf.nodes : [];
+    if (!nodes.length) return null;
+    const byId = {};
+    nodes.forEach(n => { byId[String(n.id)] = n; });
+    const linkSrc = {};
+    (wf.links || []).forEach(l => {
+        if (!Array.isArray(l) || l.length < 5) return;
+        linkSrc[String(l[0])] = { src: String(l[1]), type: String(l[5] || "") };
+    });
+    const setByName = {};
+    nodes.forEach(n => {
+        if (!/^SetNode$/i.test(String(n.type || ""))) return;
+        const nm = (Array.isArray(n.widgets_values) && typeof n.widgets_values[0] === "string") ? n.widgets_values[0] : "";
+        if (!nm) return;
+        (setByName[nm] = setByName[nm] || []).push(n);
+    });
+    const strWidget = (n) => {
+        const wv = Array.isArray(n.widgets_values) ? n.widgets_values : [];
+        for (const v of wv) {
+            if (typeof v !== "string") continue;
+            const t = v.trim();
+            if (!t || /^[[{]/.test(t) || /^<lora:/i.test(t) || MPL_LORA_FILE_RE.test(t)) continue;
+            return v;
+        }
+        return null;
+    };
+    const inputLinkOf = (n, names) => {
+        const ins = Array.isArray(n.inputs) ? n.inputs : [];
+        for (const it of ins) {
+            const nm = String(it.name || "").toLowerCase();
+            if (!names.some(x => nm === x || nm.includes(x))) continue;
+            if (it.link === null || it.link === undefined || it.link === "") continue;
+            if (linkSrc[String(it.link)]) return String(it.link);
+        }
+        return null;
+    };
+    const textOf = (nodeId, seen, depth) => {
+        if (!nodeId || seen[nodeId] || depth > 16) return null;
+        seen[nodeId] = 1;
+        const n = byId[nodeId];
+        if (!n) return null;
+        const ct = String(n.type || "");
+        if (/^GetNode$/i.test(ct)) {
+            const nm = String((Array.isArray(n.widgets_values) && n.widgets_values[0]) || "");
+            for (const s of (setByName[nm] || [])) {
+                const lk = inputLinkOf(s, ["conditioning", "text", "string", "positive", "prompt", "clip"]);
+                const t = lk ? textOf(linkSrc[lk].src, seen, depth + 1) : null;
+                if (t && t.trim()) return t;
+            }
+            return null;
+        }
+        if (/ConditioningZeroOut/i.test(ct)) return null;
+        const lk = inputLinkOf(n, ["text", "prompt", "positive", "string"]);
+        if (lk) {
+            const t = textOf(linkSrc[lk].src, seen, depth + 1);
+            if (t && t.trim()) return t;
+        }
+        return strWidget(n);
+    };
+    const pos = [], neg = [];
+    let negZero = false, found = false;
+    nodes.forEach(n => {
+        if (!_mplIsSamplerClass(String(n.type || "")) || Number(n.mode) === 2 || Number(n.mode) === 4) return;
+        (Array.isArray(n.inputs) ? n.inputs : []).forEach(it => {
+            const nm = String(it.name || "").toLowerCase();
+            if (nm !== "positive" && nm !== "negative") return;
+            if (it.link === null || it.link === undefined || it.link === "") return;
+            const ls = linkSrc[String(it.link)];
+            if (!ls) return;
+            if (nm === "negative") {
+                const sn = byId[ls.src];
+                if (sn && /ConditioningZeroOut/i.test(String(sn.type || ""))) negZero = true;
+            }
+            const t = textOf(ls.src, {}, 0);
+            if (t && t.trim()) {
+                found = true;
+                const dst = nm === "positive" ? pos : neg;
+                if (!dst.includes(t.trim())) dst.push(t.trim());
+            }
+        });
+    });
+    if (!found) {
+        const cands = [];
+        nodes.forEach(n => {
+            if (Number(n.mode) === 2 || Number(n.mode) === 4) return;
+            const ct = String(n.type || "");
+            if (!/CLIPTextEncode|WeiLinPrompt|MagicText|Prompt|Text|String/i.test(ct)) return;
+            const t = textOf(String(n.id), {}, 0);
+            if (!t) return;
+            const s = t.trim();
+            if (s.length < 2) return;
+            if (!cands.some(c => c.t === s)) cands.push({ t: s });
+        });
+        cands.sort((a, b) => b.t.length - a.t.length);
+        if (cands.length) {
+            pos.push(cands[0].t);
+            cands.slice(1, 2).forEach(c => neg.push(c.t));
+            found = true;
+        }
+        if (!neg.length && !negZero) {
+            negZero = nodes.some(n => /ConditioningZeroOut/i.test(String(n.type || ""))
+                && Number(n.mode) !== 2 && Number(n.mode) !== 4
+                && (Array.isArray(n.outputs) ? n.outputs : []).some(o => (o.links || []).some(lid => linkSrc[String(lid)])));
+        }
+    }
+    if (!pos.length && !neg.length && !negZero) return null;
+    return { positive: pos.join("\n\n"), negative: neg.join("\n\n"), negZero: negZero && !neg.length };
+}
+function mplMetaFromWorkflow(wfText) {
+    const wf = mplMetaParseJson(wfText);
+    if (!wf || !Array.isArray(wf.nodes)) return null;
+    const segments = [];
+    wf.nodes.forEach(n => {
+        if (!n || !_mplIsSamplerClass(n.type) || Number(n.mode) === 2 || Number(n.mode) === 4) return;
+        const wv = Array.isArray(n.widgets_values) ? n.widgets_values : [];
+        const rows = [];
+        if (/KSamplerAdvanced/.test(String(n.type))) {
+            [["noise_seed", "Noise Seed", 1], ["start_at_step", "起始步", 3], ["end_at_step", "结束步", 4],
+             ["cfg", "CFG", 5], ["sampler_name", "采样器", 6], ["scheduler", "调度器", 7], ["denoise", "重绘幅度", 8]]
+                .forEach(([k, lab, i]) => { if (wv[i] !== undefined) rows.push({ k, label: lab, v: String(wv[i]), src: "workflow" }); });
+        } else {
+            [["seed", "Seed", 0], ["steps", "步数", 2], ["cfg", "CFG", 3], ["sampler_name", "采样器", 4],
+             ["scheduler", "调度器", 5], ["denoise", "重绘幅度", 6]]
+                .forEach(([k, lab, i]) => { if (wv[i] !== undefined) rows.push({ k, label: lab, v: String(wv[i]), src: "workflow" }); });
+        }
+        if (rows.length) segments.push({ id: String(n.id || ""), type: String(n.type || "Sampler"), rows });
+    });
+    const pp = mplPromptsFromWorkflowGraph(wf);
+    return {
+        params: segments.length ? segments : null,
+        prompts: pp ? { positive: pp.positive, negative: pp.negative } : null,
+        negZero: !!(pp && pp.negZero),
+    };
+}
+function mplExtractMetaInfo(promptText, workflowText, parametersText) {
+    const out = { params: null, prompts: null, negZero: false, src: "" };
+    const p = mplSampleParamsFromPrompt(promptText);
+    const pr = mplPromptsFromPrompt(promptText);
+    if (p) { out.params = p; out.src = "prompt JSON"; }
+    if (pr) {
+        out.prompts = { positive: pr.positive, negative: pr.negative };
+        out.negZero = !!pr.negZero;
+        out.src = out.src || "prompt JSON";
+    }
+    if (!out.params || !out.prompts) {
+        const wf = mplMetaFromWorkflow(workflowText);
+        if (wf) {
+            if (!out.params && wf.params) { out.params = wf.params; out.src = out.src || "workflow JSON"; }
+            if (!out.prompts && wf.prompts) { out.prompts = wf.prompts; out.src = out.src || "workflow JSON"; }
+            if (wf.negZero) out.negZero = true;
+        }
+    }
+    if (!out.prompts && parametersText) {
+        const pa = mplPromptsFromParameters(parametersText);
+        if (pa) { out.prompts = pa; out.src = out.src || "A1111 参数"; }
+    }
+    if (!out.params && parametersText) {
+        const m = String(parametersText).match(/Steps:\s*([^,\n]+)(?:,\s*Sampler:\s*([^,\n]+))?(?:,\s*CFG scale:\s*([^,\n]+))?(?:,\s*Seed:\s*([^,\n]+))?(?:,\s*Size:\s*([^,\n]+))?/i);
+        if (m) {
+            const rows = [];
+            if (m[1]) rows.push({ k: "steps", label: "步数", v: m[1].trim(), src: "parameters" });
+            if (m[2]) rows.push({ k: "sampler_name", label: "采样器", v: m[2].trim(), src: "parameters" });
+            if (m[3]) rows.push({ k: "cfg", label: "CFG", v: m[3].trim(), src: "parameters" });
+            if (m[4]) rows.push({ k: "seed", label: "Seed", v: m[4].trim(), src: "parameters" });
+            if (m[5]) rows.push({ k: "size", label: "分辨率", v: m[5].trim(), src: "parameters" });
+            if (rows.length) out.params = [{ id: "1", type: "A1111", rows }];
+        }
+    }
+    return out;
+}
+
+// ---------- 缺失 LoRA 在线候选查找（RED / Civitai + 各站手动直达） ----------
+const MPL_GENERIC_LORA_WORDS = new Set([
+    "lora", "loras", "style", "sytle", "model", "version", "v1", "v2", "v3", "krea", "krea2", "k2",
+    "anima", "moss", "flux", "illustrious", "noobai", "sd", "sdxl", "turbo", "rank", "fp16", "fp8",
+]);
+function mplLoraSearchQueries(name) {
+    let base = String(name || "").split(/[/\\]/).pop()
+        .replace(MPL_LORA_FILE_RE, "")
+        .replace(/\s*(c1|ep|epoch|st|rank|r)\s*-?\s*\d+\s*$/i, "")
+        .replace(/[_-]+/g, " ")
+        .trim();
+    const qs = [];
+    const push = (x) => { x = String(x || "").trim(); if (x && !qs.includes(x)) qs.push(x); };
+    const split = base
+        .replace(/([a-z])([A-Z])/g, "$1 $2")
+        .replace(/([A-Za-z])(\d)/g, "$1 $2")
+        .replace(/\s+(sft|bf16|fp16|fp8|int8|int4|turbo|diff|v\d+)\b/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    const runs = (split.match(/[A-Za-z]{3,}/g) || []).filter(r => !MPL_GENERIC_LORA_WORDS.has(r.toLowerCase()));
+    push(split);
+    if (runs.length >= 2) push(runs.slice(0, 2).join(" "));
+    runs.slice(0, 3).forEach(r => { if (r.length <= 14) push(r); });
+    (base.match(/[\u4e00-\u9fff]{2,}/g) || []).forEach(zh => { if (zh.length <= 8) push(zh); });
+    push(base);
+    return qs.slice(0, 6);
+}
+function mplNormFile(s) {
+    return String(s || "").toLowerCase().replace(MPL_LORA_FILE_RE, "").replace(/[_\-.\s()（）[\]+]+/g, "");
+}
+function mplFileSimilarity(t, f) {
+    if (!t || !f) return 0;
+    if (t === f) return 100;
+    const mn = Math.min(t.length, f.length), mx = Math.max(t.length, f.length);
+    if ((f.includes(t) || t.includes(f)) && mn / mx >= 0.55) return 90;
+    const bg = (s) => { const r = new Set(); for (let i = 0; i < s.length - 1; i++) r.add(s.slice(i, i + 2)); return r; };
+    const a = bg(t), b = bg(f);
+    let it = 0;
+    a.forEach(x => { if (b.has(x)) it++; });
+    return Math.round(it / Math.max(1, a.size + b.size - it) * 92 * (mn / mx));
+}
+async function mplSearchMissingLoraCandidates(name, contextFamilies) {
+    const queries = mplLoraSearchQueries(name);
+    const stem = String(name || "").split(/[/\\]/).pop().replace(MPL_LORA_FILE_RE, "").trim();
+    const tNorm = mplNormFile(stem.replace(/\s*(c1|ep|epoch|st|rank|r)\s*-?\s*\d+\s*$/i, ""));
+    const targetFams = mplBaseFamilies(name);
+    if (contextFamilies) contextFamilies.forEach(f => targetFams.add(f));
+    const byId = new Map();
+    const fetchOne = async (baseHost, q) => {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 8000);
+        try {
+            const r = await fetch(`https://${baseHost}/api/v1/models?types=LORA&limit=25&query=${encodeURIComponent(q)}`, { signal: ctl.signal });
+            if (!r.ok) return [];
+            const j = await r.json();
+            return Array.isArray(j?.items) ? j.items : [];
+        } catch (_) {
+            return [];
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+    const absorb = (models) => {
+        (models || []).forEach(m => {
+            if (!m || !m.id) return;
+            let best = { sim: 0, file: "", ver: null, vname: "", baseModel: "" };
+            (m.modelVersions || []).forEach(v => (v.files || []).forEach(f => {
+                const sim = mplFileSimilarity(tNorm, mplNormFile(f.name));
+                if (sim > best.sim) {
+                    best = { sim, file: f.name || "", ver: v.id || null, vname: String(v.name || ""), baseModel: v.baseModel || "" };
+                }
+            }));
+            const titleNorm = mplNormFile(m.name || "");
+            if (tNorm.length >= 3 && titleNorm.includes(tNorm) && best.sim < 70) best.sim = 70;
+            const candFams = mplBaseFamilies([m.name, best.baseModel, best.file, best.vname, (m.tags || []).join(" ")].join(" "));
+            if (!mplFamiliesCompatible(targetFams, candFams)) return;
+            const prev = byId.get(m.id);
+            if (!prev || best.sim > prev.sim) {
+                byId.set(m.id, {
+                    id: m.id,
+                    name: m.name || best.file || stem,
+                    sim: best.sim,
+                    fileName: best.file,
+                    versionName: best.vname,
+                    versionId: best.ver,
+                    baseModel: best.baseModel,
+                    red: `https://civitai.red/models/${m.id}${best.ver ? "?modelVersionId=" + best.ver : ""}`,
+                    civitai: `https://civitai.com/models/${m.id}${best.ver ? "?modelVersionId=" + best.ver : ""}`,
+                    download: best.ver ? `https://civitai.red/api/download/models/${best.ver}` : "",
+                });
+            }
+        });
+    };
+    const packs = await Promise.all(queries.slice(0, 4).map(q => fetchOne("civitai.red", q)));
+    packs.forEach(absorb);
+    if (!byId.size && queries.length) {
+        const fb = await Promise.all(queries.slice(0, 2).map(q => fetchOne("civitai.com", q)));
+        fb.forEach(absorb);
+    }
+    return Array.from(byId.values())
+        .filter(x => x.sim >= 40)
+        .sort((a, b) => b.sim - a.sim)
+        .slice(0, 3);
+}
+function mplShowMissingLoraLinksModal(missingNames, contextFamilies, prefetchedMap) {
+    document.querySelectorAll(".mpl-missing-links-overlay").forEach(el => el.remove());
+    const overlay = document.createElement("div");
+    overlay.className = "ma-modal-backdrop mpl-missing-links-overlay";
+    overlay.style.cssText = "position:fixed;inset:0;z-index:10075;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;";
+    const box = document.createElement("div");
+    box.className = "ma-modal ma-modal-static-anim";
+    box.style.cssText = "box-sizing:border-box;width:min(720px,94vw);max-height:84vh;display:flex;flex-direction:column;background:#111114;border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,.78);color:#f4f4f5;font:12.5px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;overflow:hidden;";
+    const head = document.createElement("div");
+    head.style.cssText = "padding:14px 18px;background:#151519;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:10px;";
+    const title = document.createElement("div");
+    title.textContent = `🔍 查找缺失 LoRA 链接（共 ${missingNames.length} 个）`;
+    title.style.cssText = "font-size:14.5px;font-weight:650;flex:1;";
+    const closeX = document.createElement("button");
+    closeX.type = "button";
+    closeX.className = "ma-btn";
+    closeX.textContent = "✕";
+    closeX.style.cssText = "padding:2px 8px;background:transparent;border-color:transparent;color:#a1a1aa;";
+    closeX.onclick = () => overlay.remove();
+    head.append(title, closeX);
+
+    const body = document.createElement("div");
+    body.style.cssText = "padding:14px 18px;display:flex;flex-direction:column;gap:10px;overflow:auto;flex:1;min-height:0;";
+
+    const mkSmallBtn = (label, onClick, accent) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = accent ? "ma-btn ma-btn-primary" : "ma-btn";
+        b.textContent = label;
+        b.style.cssText = "padding:3px 9px;font-size:11.5px;white-space:nowrap;";
+        b.onclick = onClick;
+        return b;
+    };
+
+    const renderRow = (rawName, cands, loading) => {
+        const card = document.createElement("div");
+        card.style.cssText = "padding:10px 12px;background:#18181c;border:1px solid rgba(255,255,255,0.08);border-radius:10px;display:flex;flex-direction:column;gap:8px;";
+        const top = document.createElement("div");
+        top.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+        const nm = document.createElement("span");
+        nm.textContent = rawName;
+        nm.style.cssText = "font:12px Consolas,monospace;color:#fca5a5;font-weight:600;word-break:break-all;flex:1;";
+        top.appendChild(nm);
+
+        const term = String(rawName || "").replace(/\\/g, "/").split("/").pop().replace(MPL_LORA_FILE_RE, "").trim();
+        const manualBar = document.createElement("div");
+        manualBar.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:#71717a;";
+        const mLab = document.createElement("span");
+        mLab.textContent = "各站手动搜索：";
+        manualBar.appendChild(mLab);
+        [
+            ["RED站", `https://civitai.red/models?query=${encodeURIComponent(term)}`],
+            ["C站", `https://civitai.com/models?query=${encodeURIComponent(term)}`],
+            ["魔塔", `https://www.modelscope.cn/models?name=${encodeURIComponent(term)}`],
+            ["抱脸", `https://huggingface.co/models?search=${encodeURIComponent(term)}`],
+            ["CivArchive", `https://civarchive.com/?q=${encodeURIComponent(term)}`],
+        ].forEach(([lab, u]) => {
+            manualBar.appendChild(mkSmallBtn(lab, () => void mplOpenInDefaultBrowser(u), false));
+        });
+
+        card.appendChild(top);
+        if (loading) {
+            const st = document.createElement("div");
+            st.textContent = "正在检索 RED / Civitai 候选…";
+            st.style.cssText = "font-size:11.5px;color:#a1a1aa;";
+            card.appendChild(st);
+        } else if (!cands || !cands.length) {
+            const st = document.createElement("div");
+            st.textContent = "未自动匹配到高置信候选，可使用下方各站手动搜索。";
+            st.style.cssText = "font-size:11.5px;color:#71717a;";
+            card.appendChild(st);
+        } else {
+            cands.forEach(c => {
+                const crow = document.createElement("div");
+                crow.style.cssText = "display:flex;align-items:center;gap:8px;padding:7px 9px;background:#0e0e12;border:1px solid " +
+                    (c.sim >= 100 ? "rgba(52,211,153,0.45)" : "rgba(255,255,255,0.08)") + ";border-radius:8px;flex-wrap:wrap;";
+                const badge = document.createElement("span");
+                badge.textContent = c.sim >= 100 ? "100% 同名" : `${c.sim}%`;
+                badge.style.cssText = "padding:1px 6px;border-radius:5px;font-size:11px;font-weight:600;background:" +
+                    (c.sim >= 100 ? "rgba(16,185,129,0.22);color:#6ee7b7;" : "rgba(99,102,241,0.18);color:#a5b4fc;");
+                const info = document.createElement("div");
+                info.style.cssText = "flex:1;min-width:160px;overflow:hidden;";
+                const line1 = document.createElement("div");
+                line1.textContent = c.name + (c.baseModel ? ` · ${c.baseModel}` : "");
+                line1.style.cssText = "color:#f4f4f5;font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+                const line2 = document.createElement("div");
+                line2.textContent = [c.fileName, c.versionName].filter(Boolean).join(" · ");
+                line2.style.cssText = "color:#a1a1aa;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+                info.append(line1, line2);
+                const openBtn = mkSmallBtn("打开模型页", () => void mplOpenInDefaultBrowser(c.red || c.civitai), true);
+                const copyBtn = mkSmallBtn("复制链接", () => {
+                    navigator.clipboard?.writeText(c.red || c.civitai).catch(() => {});
+                    copyBtn.textContent = "已复制";
+                    setTimeout(() => { copyBtn.textContent = "复制链接"; }, 1200);
+                }, false);
+                crow.append(badge, info);
+                if (c.download) {
+                    crow.appendChild(mkSmallBtn("直下", () => void mplOpenInDefaultBrowser(c.download), false));
+                }
+                crow.append(openBtn, copyBtn);
+                card.appendChild(crow);
+            });
+        }
+        card.appendChild(manualBar);
+        return card;
+    };
+
+    const slots = new Map();
+    missingNames.forEach((rawName) => {
+        const cached = prefetchedMap && prefetchedMap.has(rawName) ? prefetchedMap.get(rawName) : null;
+        const card = renderRow(rawName, cached, cached === null);
+        body.appendChild(card);
+        slots.set(rawName, card);
+    });
+
+    const foot = document.createElement("div");
+    foot.style.cssText = "padding:10px 18px;background:#151519;border-top:1px solid rgba(255,255,255,0.08);display:flex;justify-content:flex-end;";
+    foot.appendChild(mkSmallBtn("关闭", () => overlay.remove(), false));
+    box.append(head, body, foot);
+    overlay.appendChild(box);
+    ["pointerdown", "mousedown", "click", "dblclick", "wheel", "keydown"].forEach(ev => {
+        overlay.addEventListener(ev, (e) => e.stopPropagation(), { passive: ev === "wheel" });
+    });
+    document.body.appendChild(overlay);
+
+    const pending = missingNames.filter(n => !(prefetchedMap && prefetchedMap.has(n)));
+    if (pending.length) {
+        let idx = 0;
+        const worker = async () => {
+            while (idx < pending.length && overlay.isConnected) {
+                const rawName = pending[idx++];
+                const cands = await mplSearchMissingLoraCandidates(rawName, contextFamilies);
+                if (prefetchedMap) prefetchedMap.set(rawName, cands);
+                const oldCard = slots.get(rawName);
+                if (oldCard && oldCard.parentNode) {
+                    const nextCard = renderRow(rawName, cands, false);
+                    oldCard.replaceWith(nextCard);
+                    slots.set(rawName, nextCard);
+                }
+            }
+        };
+        void Promise.all([worker(), worker(), worker()]);
+    }
 }
 
 // 唯一的「是否启用」判定：只有显式 false / 0 / "false" 等才算停用，缺省一律启用。
@@ -927,11 +2111,32 @@ function mplCollectConfiguredLoraNames(node) {
     return [...new Set(names.filter(Boolean))];
 }
 
+let MPL_LORA_LIST_SESSION = { t: 0, files: null, mtimes: null };
+
+function mplIsLoraMissing(name) {
+    if (!name || !loraNamesCache) return false;
+    return !loraNamesCache.has(mplNormalizeLoraName(name));
+}
+
+function mplCountMissingInList(list) {
+    if (!Array.isArray(list) || !loraNamesCache) return 0;
+    let n = 0;
+    list.forEach(item => {
+        if (item && item.name && mplIsLoraMissing(item.name)) n++;
+    });
+    return n;
+}
+
 function mplUpdateMissingLoraState(node) {
     if (!node || !loraNamesCache) return;
     const missing = mplCollectConfiguredLoraNames(node)
         .filter(name => !loraNamesCache.has(mplNormalizeLoraName(name)));
+    const prevKey = Array.isArray(node._mplMissingLoras) ? node._mplMissingLoras.join("\n") : null;
+    const nextKey = missing.join("\n");
     node._mplMissingLoras = missing;
+    if (prevKey !== nextKey && typeof node.renderEmbeddedList === "function" && node.listContainer) {
+        try { node.renderEmbeddedList(); } catch (_) {}
+    }
     node.setDirtyCanvas?.(true, true);
 }
 
@@ -993,22 +2198,28 @@ function mplRefreshMissingLoraStates() {
     });
 }
 
-async function loadLoraNameList() {
-    if (loraNamesLoadPromise) return loraNamesLoadPromise;
-    loraNamesLoadPromise = (async () => {
+async function loadLoraNameList(forceRescan = false) {
+    if (!forceRescan && loraNamesLoadPromise) return loraNamesLoadPromise;
+    const p = (async () => {
         try {
-            const resp = await api.fetchApi("/ma/lora/list");
+            const url = forceRescan ? "/ma/lora/list?rescan=1" : "/ma/lora/list";
+            const resp = await api.fetchApi(url);
             const data = await resp.json();
-            mplSetLoraNameList(data?.files);
+            const files = data?.files || [];
+            const mtimes = data?.mtimes || {};
+            MPL_LORA_LIST_SESSION = { t: Date.now(), files, mtimes };
+            mplSetLoraNameList(files);
+            return data;
         } catch (e) {
-            // A failed scan must not mark every node missing.
-            loraNamesCache = null;
+            if (!forceRescan) loraNamesCache = null;
             console.warn("[MagicPowerLora] LoRA文件列表检查失败:", e);
+            return null;
         } finally {
-            loraNamesLoadPromise = null;
+            if (loraNamesLoadPromise === p) loraNamesLoadPromise = null;
         }
     })();
-    return loraNamesLoadPromise;
+    if (!forceRescan) loraNamesLoadPromise = p;
+    return p;
 }
 
 // 加载所有LoRA图片列表（类似参考代码的loadImageList）
@@ -2254,22 +3465,54 @@ app.registerExtension({
                 mplRefreshAllSidebars();
             };
 
-            // ---------- LORA 串导入弹窗（支持 <lora:名称:模型权重:CLIP权重> + 近似匹配） ----------
+            // ---------- LORA 串导入弹窗（支持拖入图片/工作流 + 提示词/采样参数查看 + 缺失 LoRA 链接查找 + 近似匹配） ----------
             nodeType.prototype.showLoraStringModal = async function() {
                 document.querySelectorAll(".mpl-lorastring-overlay").forEach(el => el.remove());
-                try { await loadLoraNameList(); } catch (e) {}
+                try { await loadLoraNameList(true); } catch (e) {}
                 try { await mplLoadExtraInfo(); } catch (e) {}
 
                 const overlay = document.createElement("div");
                 overlay.className = "ma-modal-backdrop mpl-lorastring-overlay";
-                overlay.style.cssText = "position:fixed;inset:0;z-index:10060;background:rgba(0,0,0,.68);display:flex;align-items:center;justify-content:center;";
+                overlay.style.cssText = "position:fixed;inset:0;z-index:10060;background:rgba(0,0,0,.64);display:flex;align-items:center;justify-content:center;";
 
                 const box = document.createElement("div");
                 box.className = "ma-modal ma-modal-static-anim";
-                box.style.cssText = "box-sizing:border-box;width:min(640px,94vw);max-height:86vh;display:flex;flex-direction:column;background:#111114;border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,.78);color:#f4f4f5;font:12.5px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;overflow:hidden;";
+                let _spos = null;
+                try { _spos = JSON.parse(localStorage.getItem("MA_LORA_STRING_WIN") || "null"); } catch (_) {}
+                box.style.cssText = "box-sizing:border-box;width:min(680px,94vw);max-height:88vh;display:flex;flex-direction:column;background:#111114;border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,.78);color:#f4f4f5;font:12.5px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;overflow:hidden;";
+                if (_spos && typeof _spos.left === "number" && typeof _spos.top === "number") {
+                    const dl = Math.max(8, Math.min(_spos.left, window.innerWidth - 180));
+                    const dt = Math.max(8, Math.min(_spos.top, window.innerHeight - 100));
+                    box.style.position = "fixed";
+                    box.style.left = dl + "px";
+                    box.style.top = dt + "px";
+                }
+                box.__maSaveWinPos = () => {
+                    try {
+                        const r = box.getBoundingClientRect();
+                        localStorage.setItem("MA_LORA_STRING_WIN", JSON.stringify({ left: r.left, top: r.top }));
+                    } catch (_) {}
+                };
+
+                let releaseDrag = null;
+                const closeModal = () => {
+                    try { box.__maSaveWinPos?.(); } catch (_) {}
+                    try { releaseDrag?.(); } catch (_) {}
+                    document.removeEventListener("keydown", onEscKey, true);
+                    overlay.remove();
+                };
+                const onEscKey = (e) => {
+                    if (e.key === "Escape") {
+                        // 若上层还有子弹窗（如近似匹配/缺失查找/提示词预览），让上层处理
+                        if (document.querySelector(".mpl-lora-match-overlay, .mpl-missing-links-overlay, .mpl-meta-preview-overlay")) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        closeModal();
+                    }
+                };
 
                 const head = document.createElement("div");
-                head.style.cssText = "padding:14px 18px;background:#151519;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:10px;";
+                head.style.cssText = "padding:13px 18px;background:#151519;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:10px;user-select:none;";
                 const hTitle = document.createElement("div");
                 hTitle.textContent = "📋 导入 LORA 串";
                 hTitle.style.cssText = "font-size:14.5px;font-weight:650;flex:1;";
@@ -2278,24 +3521,47 @@ app.registerExtension({
                 closeX.textContent = "✕";
                 closeX.className = "ma-btn";
                 closeX.style.cssText = "padding:2px 8px;background:transparent;border-color:transparent;color:#a1a1aa;";
-                closeX.onclick = () => overlay.remove();
+                closeX.onclick = closeModal;
                 head.append(hTitle, closeX);
 
                 const body = document.createElement("div");
                 body.style.cssText = "padding:14px 18px;display:flex;flex-direction:column;gap:10px;min-height:0;overflow:auto;flex:1;";
 
                 const tip = document.createElement("div");
-                tip.textContent = "粘贴 <lora:名称:模型权重:CLIP权重>（或每行 名称:权重）。自动忽略常见模型前缀（krea2/k2/anima 等）并容忍拼写/OCR 轻微差异，导入时自动同步触发词与作者推荐权重。";
+                tip.textContent = "支持粘贴 <lora:名称:模型权重:CLIP权重>，或直接拖入 ComfyUI 出图（PNG / WebP / JPG）与工作流 .json（支持 WeiLin 堆、自动忽略静音/旁路节点与未接线节点）。";
                 tip.style.cssText = "font-size:11.5px;color:#a1a1aa;line-height:1.55;";
+
+                // 拖入图片 / 工作流区域
+                const dropZone = document.createElement("div");
+                dropZone.style.cssText = "border:2px dashed rgba(99,102,241,0.48);background:#161722;border-radius:10px;padding:12px 16px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s;display:flex;align-items:center;justify-content:center;gap:10px;";
+                dropZone.innerHTML = '<span style="font-size:22px;line-height:1;">🖼️</span>' +
+                    '<div style="text-align:left;">' +
+                    '<div style="font-size:12.5px;font-weight:600;color:#e4e4e7;">拖入图片或工作流 .json 到这里（或点击选择，支持多选）</div>' +
+                    '<div style="font-size:11px;color:#a1a1aa;">自动解析有效 LoRA、提示词与采样参数；解析后可查看原文或查找缺失 LoRA 下载链接</div>' +
+                    '</div>';
+                const fileInput = document.createElement("input");
+                fileInput.type = "file";
+                fileInput.multiple = true;
+                fileInput.accept = "image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp,.json,application/json";
+                fileInput.style.display = "none";
+                dropZone.onclick = () => fileInput.click();
+
+                const setDropHighlight = (on) => {
+                    dropZone.style.borderColor = on ? "#818cf8" : "rgba(99,102,241,0.48)";
+                    dropZone.style.background = on ? "#20233a" : "#161722";
+                    dropZone.style.boxShadow = on ? "inset 0 0 0 1px rgba(129,140,248,0.45)" : "none";
+                };
+                dropZone.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); setDropHighlight(true); };
+                dropZone.ondragleave = (e) => { e.preventDefault(); e.stopPropagation(); setDropHighlight(false); };
 
                 const ta = document.createElement("textarea");
                 ta.className = "ma-input";
-                ta.rows = 4;
+                ta.rows = 3;
                 ta.placeholder = "示例：<lora:style_v1:0.8:0.7> <lora:detailer:0.5>";
-                ta.style.cssText = "width:100%;box-sizing:border-box;background:#09090b;border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f4f4f5;padding:9px 11px;font:12px/1.5 Consolas,monospace;resize:vertical;min-height:76px;";
+                ta.style.cssText = "width:100%;box-sizing:border-box;background:#09090b;border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f4f4f5;padding:9px 11px;font:12px/1.5 Consolas,monospace;resize:vertical;min-height:68px;";
 
                 const nameRow = document.createElement("div");
-                nameRow.style.cssText = "display:flex;align-items:center;gap:8px;";
+                nameRow.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
                 const nameLab = document.createElement("span");
                 nameLab.textContent = "新建群组名：";
                 nameLab.style.cssText = "font-size:12px;color:#a1a1aa;white-space:nowrap;";
@@ -2304,30 +3570,198 @@ app.registerExtension({
                 nameInput.className = "ma-input";
                 nameInput.value = "LORA串";
                 nameInput.placeholder = "留空则直接添加到根列表";
-                nameInput.style.cssText = "flex:1;padding:6px 10px;font-size:12px;";
+                nameInput.style.cssText = "flex:1;min-width:160px;padding:6px 10px;font-size:12px;";
                 nameRow.append(nameLab, nameInput);
 
+                // 画布上有多个 MagicPowerLoraLoader 节点时，支持选择目标节点
+                let targetNode = this;
+                const allLoaderNodes = (app?.graph?._nodes || []).filter(
+                    n => n && (n.type === NODE_NAME || n.constructor?.type === NODE_NAME)
+                );
+                if (allLoaderNodes.length > 1) {
+                    const nodeLab = document.createElement("span");
+                    nodeLab.textContent = "添加到：";
+                    nodeLab.style.cssText = "font-size:12px;color:#a1a1aa;white-space:nowrap;";
+                    const nodeSel = document.createElement("select");
+                    nodeSel.className = "ma-select";
+                    nodeSel.style.cssText = "background:#09090b;border:1px solid rgba(255,255,255,0.12);border-radius:7px;color:#f4f4f5;padding:5px 8px;font-size:12px;max-width:220px;";
+                    allLoaderNodes.forEach((nd, i) => {
+                        const opt = document.createElement("option");
+                        opt.value = String(i);
+                        const gCnt = (nd.loraData?.folders || []).length;
+                        const lCnt = (nd.loraData?.loras || []).length;
+                        opt.textContent = `#${nd.id} ${nd.title || "Power LoRA"}（${gCnt}组/${lCnt}项）`;
+                        nodeSel.appendChild(opt);
+                    });
+                    const curIdx = Math.max(0, allLoaderNodes.indexOf(this));
+                    nodeSel.value = String(curIdx);
+                    nodeSel.onchange = () => {
+                        targetNode = allLoaderNodes[parseInt(nodeSel.value, 10)] || this;
+                    };
+                    nameRow.append(nodeLab, nodeSel);
+                }
+
+                // 统计行 + 提示词/采样参数/缺失查找按钮
+                const statsRow = document.createElement("div");
+                statsRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:24px;";
                 const count = document.createElement("div");
-                count.style.cssText = "font-size:11.5px;color:#a1a1aa;min-height:18px;";
+                count.style.cssText = "font-size:11.5px;color:#a1a1aa;flex:1;min-width:180px;";
+
+                const mkMiniActionBtn = (text, titleText) => {
+                    const b = document.createElement("button");
+                    b.type = "button";
+                    b.className = "ma-btn";
+                    b.textContent = text;
+                    if (titleText) b.title = titleText;
+                    b.style.cssText = "padding:3px 9px;font-size:11.5px;white-space:nowrap;display:none;";
+                    return b;
+                };
+                const promptMetaBtn = mkMiniActionBtn("📝 提示词抓取", "查看从图片/工作流中提取的正负提示词原文");
+                const paramMetaBtn = mkMiniActionBtn("⚙ 采样参数抓取", "查看从图片/工作流中提取的采样参数");
+                const missingLinksBtn = mkMiniActionBtn("🔍 查找缺失 LoRA 链接", "从 RED / Civitai 检索未定位 LoRA 的下载链接");
+                statsRow.append(count, promptMetaBtn, paramMetaBtn, missingLinksBtn);
 
                 const list = document.createElement("div");
-                list.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;";
+                list.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;";
 
                 let parsed = [];
+                let sourceFamilies = new Set();
+                let extractedMeta = null;
+                let missingCandCache = new Map();
+
+                const showMetaPreviewModal = (kind) => {
+                    if (!extractedMeta) return;
+                    document.querySelectorAll(".mpl-meta-preview-overlay").forEach(el => el.remove());
+                    const mOv = document.createElement("div");
+                    mOv.className = "ma-modal-backdrop mpl-meta-preview-overlay";
+                    mOv.style.cssText = "position:fixed;inset:0;z-index:10075;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;";
+                    const mBox = document.createElement("div");
+                    mBox.className = "ma-modal ma-modal-static-anim";
+                    mBox.style.cssText = "box-sizing:border-box;width:min(640px,92vw);max-height:82vh;display:flex;flex-direction:column;background:#111114;border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,.78);color:#f4f4f5;font:12.5px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;overflow:hidden;";
+                    const mHead = document.createElement("div");
+                    mHead.style.cssText = "padding:12px 16px;background:#151519;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:8px;";
+                    const mTitle = document.createElement("div");
+                    mTitle.textContent = kind === "prompts"
+                        ? `📝 提示词抓取（来源：${extractedMeta.src || "元数据"}）`
+                        : `⚙ 采样参数抓取（来源：${extractedMeta.src || "元数据"}）`;
+                    mTitle.style.cssText = "font-size:14px;font-weight:650;flex:1;";
+                    const mClose = document.createElement("button");
+                    mClose.type = "button"; mClose.className = "ma-btn"; mClose.textContent = "✕";
+                    mClose.style.cssText = "padding:2px 8px;background:transparent;border-color:transparent;color:#a1a1aa;";
+                    mClose.onclick = () => mOv.remove();
+                    mHead.append(mTitle, mClose);
+
+                    const mBody = document.createElement("div");
+                    mBody.style.cssText = "padding:14px 16px;display:flex;flex-direction:column;gap:12px;overflow:auto;flex:1;";
+                    const mkCopy = (txt, label) => {
+                        const b = document.createElement("button");
+                        b.type = "button"; b.className = "ma-btn"; b.textContent = label || "复制";
+                        b.style.cssText = "padding:2px 8px;font-size:11px;";
+                        b.onclick = () => {
+                            navigator.clipboard?.writeText(txt).catch(() => {});
+                            b.textContent = "已复制";
+                            setTimeout(() => { b.textContent = label || "复制"; }, 1200);
+                        };
+                        return b;
+                    };
+
+                    if (kind === "prompts") {
+                        const pr = extractedMeta.prompts || { positive: "", negative: "" };
+                        const addBlock = (lab, txt, note) => {
+                            const sec = document.createElement("div");
+                            sec.style.cssText = "display:flex;flex-direction:column;gap:6px;";
+                            const bar = document.createElement("div");
+                            bar.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+                            const lb = document.createElement("span");
+                            lb.textContent = lab + (note ? `（${note}）` : "");
+                            lb.style.cssText = "font-size:12px;font-weight:600;color:#d4d4d8;";
+                            bar.appendChild(lb);
+                            if (txt) bar.appendChild(mkCopy(txt, "复制"));
+                            const pre = document.createElement("pre");
+                            pre.textContent = txt || "（无）";
+                            pre.style.cssText = "margin:0;padding:10px 12px;background:#09090b;border:1px solid rgba(255,255,255,0.08);border-radius:8px;white-space:pre-wrap;word-break:break-word;font:12px/1.55 Consolas,monospace;color:" + (txt ? "#f4f4f5" : "#71717a") + ";max-height:240px;overflow:auto;user-select:text;";
+                            sec.append(bar, pre);
+                            mBody.appendChild(sec);
+                        };
+                        addBlock("正向提示词", pr.positive || "");
+                        addBlock("负向提示词", pr.negative || "", extractedMeta.negZero ? "经 ConditioningZeroOut 置零，实际生效为空" : "");
+                    } else {
+                        const segs = extractedMeta.params || [];
+                        const summaryLines = [];
+                        segs.forEach((sg, idx) => {
+                            const card = document.createElement("div");
+                            card.style.cssText = "padding:10px 12px;background:#18181c;border:1px solid rgba(255,255,255,0.08);border-radius:9px;";
+                            const sh = document.createElement("div");
+                            sh.textContent = `采样段 #${idx + 1} · ${sg.type || "Sampler"}`;
+                            sh.style.cssText = "font-size:12px;font-weight:600;color:#a5b4fc;margin-bottom:6px;";
+                            card.appendChild(sh);
+                            const grid = document.createElement("div");
+                            grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px 12px;font-size:12px;";
+                            const segText = [];
+                            (sg.rows || []).forEach(r => {
+                                const kv = document.createElement("div");
+                                kv.style.cssText = "display:flex;gap:6px;align-items:baseline;";
+                                kv.innerHTML = `<span style="color:#a1a1aa;white-space:nowrap;">${r.label}:</span><span style="color:#f4f4f5;font-family:Consolas,monospace;word-break:break-all;user-select:text;">${String(r.v).replace(/</g, "&lt;")}</span>`;
+                                grid.appendChild(kv);
+                                segText.push(`${r.label}: ${r.v}`);
+                            });
+                            summaryLines.push(`[#${idx + 1} ${sg.type}] ${segText.join(" | ")}`);
+                            card.appendChild(grid);
+                            mBody.appendChild(card);
+                        });
+                        if (summaryLines.length) {
+                            const copyRow = document.createElement("div");
+                            copyRow.style.cssText = "display:flex;justify-content:flex-end;";
+                            copyRow.appendChild(mkCopy(summaryLines.join("\n"), "复制全部参数"));
+                            mBody.appendChild(copyRow);
+                        }
+                    }
+                    mBox.append(mHead, mBody);
+                    mOv.appendChild(mBox);
+                    ["pointerdown", "mousedown", "click", "dblclick", "wheel", "keydown"].forEach(ev => {
+                        mOv.addEventListener(ev, (e) => e.stopPropagation(), { passive: ev === "wheel" });
+                    });
+                    mOv.addEventListener("mousedown", (e) => { if (e.target === mOv) mOv.remove(); });
+                    document.body.appendChild(mOv);
+                };
+
+                promptMetaBtn.onclick = () => showMetaPreviewModal("prompts");
+                paramMetaBtn.onclick = () => showMetaPreviewModal("params");
+
+                const updateMetaButtons = () => {
+                    if (!extractedMeta) {
+                        promptMetaBtn.style.display = "none";
+                        paramMetaBtn.style.display = "none";
+                        return;
+                    }
+                    const hasPrompt = !!(extractedMeta.prompts && (extractedMeta.prompts.positive || extractedMeta.prompts.negative || extractedMeta.negZero));
+                    const hasParams = !!(extractedMeta.params && extractedMeta.params.length);
+                    promptMetaBtn.style.display = "";
+                    promptMetaBtn.disabled = !hasPrompt;
+                    promptMetaBtn.style.color = hasPrompt ? "#6ee7b7" : "#71717a";
+                    promptMetaBtn.style.borderColor = hasPrompt ? "rgba(52,211,153,0.4)" : "rgba(255,255,255,0.1)";
+                    paramMetaBtn.style.display = "";
+                    paramMetaBtn.disabled = !hasParams;
+                    paramMetaBtn.style.color = hasParams ? "#6ee7b7" : "#71717a";
+                    paramMetaBtn.style.borderColor = hasParams ? "rgba(52,211,153,0.4)" : "rgba(255,255,255,0.1)";
+                };
+
                 const renderParsed = () => {
                     list.innerHTML = "";
                     parsed.forEach((it) => {
                         const row = document.createElement("div");
-                        row.style.cssText = "display:flex;align-items:center;gap:8px;padding:7px 10px;background:#18181c;border:1px solid rgba(255,255,255,0.08);border-radius:8px;font-size:12px;";
+                        row.style.cssText = "display:flex;align-items:center;gap:8px;padding:7px 10px;background:" +
+                            (!it._found ? "rgba(239,68,68,0.08)" : "#18181c") + ";border:1px solid " +
+                            (!it._found ? "rgba(239,68,68,0.28)" : "rgba(255,255,255,0.08)") + ";border-radius:8px;font-size:12px;";
                         const chk = document.createElement("input");
                         chk.type = "checkbox";
                         chk.checked = it.enabled !== false;
                         chk.style.cssText = "accent-color:#6366f1;cursor:pointer;";
                         chk.onchange = () => { it.enabled = chk.checked; };
                         const nm = document.createElement("span");
-                        nm.textContent = (it.name.split(/[/\\]/).pop() || it.name).replace(/\.(safetensors|ckpt|pt|pth|bin|gguf|onnx)$/i, "");
+                        nm.textContent = (!it._found ? "⚠ " : "") + (it.name.split(/[/\\]/).pop() || it.name).replace(MPL_LORA_FILE_RE, "");
                         nm.title = it._fuzzy ? `${it._rawName} → ${it.name}` : it.name;
-                        nm.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:" + (it._found ? (it._fuzzy ? "#fbbf24" : "#f4f4f5") : "#f87171") + ";";
+                        nm.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:" + (it._found ? (it._fuzzy ? "#fbbf24" : "#f4f4f5") : "#fca5a5") + ";";
                         const mkWeight = (label, value, key, color) => {
                             const el = document.createElement("span");
                             el.textContent = label + " " + Number(value).toFixed(2);
@@ -2363,21 +3797,132 @@ app.registerExtension({
                         list.appendChild(row);
                     });
                     const ok = parsed.filter(x => x._found).length;
+                    const missingItems = parsed.filter(x => x.enabled !== false && !x._found);
                     const fuzzy = parsed.filter(x => x.enabled && x._matchCandidates?.length).length;
                     count.textContent = parsed.length
                         ? ("解析到 " + parsed.length + " 个 LoRA，本机定位 " + ok + " 个" +
-                            (parsed.length - ok ? "（未定位的会保留，加载时按缺失提示）" : "") +
+                            (missingItems.length ? `，缺失 ${missingItems.length} 个` : "") +
                             (fuzzy ? `；近似匹配 ${fuzzy} 个，加入时会确认` : ""))
-                        : "请粘贴 LORA 串进行解析";
+                        : "请粘贴 LORA 串或拖入图片 / 工作流 .json 进行解析";
+                    if (missingItems.length) {
+                        missingLinksBtn.style.display = "";
+                        missingLinksBtn.style.color = "#fca5a5";
+                        missingLinksBtn.style.borderColor = "rgba(239,68,68,0.42)";
+                        missingLinksBtn.textContent = `🔍 查找缺失 LoRA 链接（${missingItems.length}）`;
+                    } else {
+                        missingLinksBtn.style.display = "none";
+                    }
+                    updateMetaButtons();
                 };
+
+                missingLinksBtn.onclick = async () => {
+                    // 点查找前先实扫一次本地，避免刚下载完的仍被标缺失
+                    try { await loadLoraNameList(true); } catch (_) {}
+                    parsed = mplParseLoraString(ta.value, loraNamesOptionsCache, sourceFamilies);
+                    renderParsed();
+                    const missingNames = [...new Set(parsed.filter(x => x.enabled !== false && !x._found).map(x => x._rawName || x.name))];
+                    if (!missingNames.length) {
+                        void mplAlert("所有 LoRA 已在本机定位，没有缺失项。");
+                        return;
+                    }
+                    mplShowMissingLoraLinksModal(missingNames, sourceFamilies, missingCandCache);
+                };
+
                 const parseAndRender = () => {
-                    parsed = mplParseLoraString(ta.value);
+                    parsed = mplParseLoraString(ta.value, loraNamesOptionsCache, sourceFamilies);
                     renderParsed();
                 };
-                ta.oninput = parseAndRender;
+                ta.oninput = () => {
+                    sourceFamilies = new Set();
+                    extractedMeta = null;
+                    missingCandCache = new Map();
+                    parseAndRender();
+                };
+
+                const handleImportedFiles = async (fileList) => {
+                    const files = Array.from(fileList || []).filter(Boolean);
+                    if (!files.length) return;
+                    const prevHtml = dropZone.innerHTML;
+                    dropZone.innerHTML = '<span style="font-size:13px;color:#a5b4fc;">⏳ 正在读取文件元数据并解析 LoRA…</span>';
+                    try {
+                        await loadLoraNameList(true);
+                        const collected = [];
+                        const fams = new Set();
+                        let lastMeta = null;
+                        let firstStem = "";
+                        const errs = [];
+                        for (const f of files) {
+                            const fname = String(f.name || "");
+                            if (!firstStem && fname) firstStem = fname.replace(/\.[^.]+$/, "");
+                            if (/\.json$/i.test(fname) || f.type === "application/json") {
+                                const txt = await f.text();
+                                const obj = mplParseLoose(txt);
+                                if (obj) {
+                                    mplFamiliesFromWorkflow(obj).forEach(x => fams.add(x));
+                                    const entries = mplLorasFromJsonText(txt, loraNamesOptionsCache, fams);
+                                    collected.push(...entries);
+                                    const isWf = Array.isArray(obj.nodes);
+                                    lastMeta = mplExtractMetaInfo(isWf ? "" : txt, isWf ? txt : "", "");
+                                } else {
+                                    errs.push(`${fname}：不是有效的 JSON`);
+                                }
+                            } else {
+                                const buf = await f.arrayBuffer();
+                                const resp = await api.fetchApi("/ma/lora/string/media_meta", {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/octet-stream" },
+                                    body: buf,
+                                });
+                                const meta = await resp.json().catch(() => null);
+                                if (!meta || !meta.success) {
+                                    errs.push(`${fname}：${(meta && meta.error) || "未读取到生成参数"}`);
+                                    continue;
+                                }
+                                const pTxt = meta.prompt || "";
+                                const wTxt = meta.workflow || "";
+                                const paramTxt = meta.parameters || "";
+                                if (pTxt) mplFamiliesFromWorkflow(mplParseLoose(pTxt)).forEach(x => fams.add(x));
+                                if (wTxt) mplFamiliesFromWorkflow(mplParseLoose(wTxt)).forEach(x => fams.add(x));
+                                const fromP = pTxt ? mplLorasFromJsonText(pTxt, loraNamesOptionsCache, fams) : [];
+                                const fromW = wTxt ? mplLorasFromJsonText(wTxt, loraNamesOptionsCache, fams) : [];
+                                const fromParamTags = paramTxt ? mplLoraTagsInText(paramTxt) : [];
+                                const fromHashes = paramTxt ? mplLorasFromHashesText(paramTxt) : [];
+                                collected.push(...fromP, ...fromW, ...fromParamTags, ...fromHashes);
+                                lastMeta = mplExtractMetaInfo(pTxt, wTxt, paramTxt);
+                            }
+                        }
+                        const merged = mplMergeLoraEntries(collected, loraNamesOptionsCache, fams);
+                        sourceFamilies = fams;
+                        extractedMeta = lastMeta;
+                        missingCandCache = new Map();
+                        if (merged.length) {
+                            ta.value = mplFormatLoraString(merged);
+                            if (firstStem && (!nameInput.value.trim() || nameInput.value.trim() === "LORA串")) {
+                                nameInput.value = firstStem.slice(0, 48);
+                            }
+                        } else if (errs.length) {
+                            void mplAlert(errs.join("\n"));
+                        } else {
+                            void mplAlert("已读取元数据，但未在生效采样链中检测到 LoRA。提示词与采样参数仍可点击下方按钮查看。");
+                        }
+                        parseAndRender();
+                    } catch (err) {
+                        void mplAlert("解析文件失败：" + (err?.message || err));
+                    } finally {
+                        dropZone.innerHTML = prevHtml;
+                        fileInput.value = "";
+                    }
+                };
+                dropZone.ondrop = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDropHighlight(false);
+                    void handleImportedFiles(e.dataTransfer?.files);
+                };
+                fileInput.onchange = () => void handleImportedFiles(fileInput.files);
 
                 const btns = document.createElement("div");
-                btns.style.cssText = "padding:12px 18px;background:#151519;border-top:1px solid rgba(255,255,255,0.08);display:flex;justify-content:flex-end;gap:8px;";
+                btns.style.cssText = "padding:12px 18px;background:#151519;border-top:1px solid rgba(255,255,255,0.08);display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;";
                 const mkBtn = (text, primary, fn) => {
                     const b = document.createElement("button");
                     b.type = "button";
@@ -2389,6 +3934,15 @@ app.registerExtension({
                 const collect = async () => {
                     const matches = parsed.filter(x => x.enabled && x._matchCandidates?.length);
                     if (matches.length && !(await mplChooseLoraMatches(matches))) return null;
+                    renderParsed();
+                    const unresolved = parsed.filter(x => x.enabled && !x._found);
+                    if (unresolved.length) {
+                        const goAdd = await mplConfirm(
+                            `当前仍有 ${unresolved.length} 个 LoRA 未在本机找到，直接加入节点后会在列表标红并在运行时提示缺失。\n\n确定继续加入吗？（也可点取消后点击「🔍 查找缺失 LoRA 链接」）`,
+                            { title: "存在未定位的 LoRA", okText: "确认加入", cancelText: "返回查找" }
+                        );
+                        if (!goAdd) return null;
+                    }
                     const items = parsed.filter(x => x.enabled).map(x => {
                         const c = Object.assign({}, x);
                         delete c._found;
@@ -2401,36 +3955,42 @@ app.registerExtension({
                     return items;
                 };
                 const addToNode = (groupName, items) => {
+                    const dst = targetNode || this;
+                    if (!dst.loraData) dst.loraData = { loras: [], folders: [] };
                     if (groupName) {
-                        this.loraData.folders.push({ name: groupName, loras: items, collapsed: false });
+                        dst.loraData.folders.push({ name: groupName, loras: items, collapsed: false });
                     } else {
-                        items.forEach(it => this.loraData.loras.push(it));
+                        items.forEach(it => dst.loraData.loras.push(it));
                     }
-                    this.renderEmbeddedList();
-                    this.updateWidget();
+                    dst.renderEmbeddedList();
+                    dst.updateWidget();
                 };
-                btns.appendChild(mkBtn("取消", false, () => overlay.remove()));
+                btns.appendChild(mkBtn("取消", false, closeModal));
                 btns.appendChild(mkBtn("直接加入根列表", false, async () => {
                     const items = await collect();
                     if (!items) return;
                     addToNode("", items);
-                    overlay.remove();
+                    closeModal();
                 }));
                 btns.appendChild(mkBtn("加入为群组", true, async () => {
                     const items = await collect();
                     if (!items) return;
                     addToNode(nameInput.value.trim() || "LORA串", items);
-                    overlay.remove();
+                    closeModal();
                 }));
 
-                body.append(tip, ta, nameRow, count, list);
+                body.append(tip, dropZone, fileInput, ta, nameRow, statsRow, list);
                 box.append(head, body, btns);
                 overlay.appendChild(box);
                 ["pointerdown", "mousedown", "click", "dblclick", "wheel", "keydown"].forEach(ev => {
                     overlay.addEventListener(ev, (e) => e.stopPropagation(), { passive: ev === "wheel" });
                 });
-                overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) overlay.remove(); });
+                // 仅点取消/关闭/加入/Esc 关闭，避免拖拽或编辑途中点空遮罩误关丢内容
                 document.body.appendChild(overlay);
+                document.addEventListener("keydown", onEscKey, true);
+                if (typeof this.makeDialogDraggable === "function") {
+                    releaseDrag = this.makeDialogDraggable(box, head);
+                }
                 parseAndRender();
                 setTimeout(() => { try { ta.focus(); } catch (e) {} }, 30);
             };
@@ -2655,6 +4215,31 @@ app.registerExtension({
                     .mpl-footer {
                         height: 38px; background: #141418; border-top: 1px solid var(--ma-border);
                         display: flex; align-items: center; padding: 0 6px; gap: 5px; pointer-events: auto;
+                        container-type: inline-size;
+                    }
+                    @container (max-width: 440px) {
+                        .mpl-footer { gap: 3px; padding: 0 4px; }
+                        .mpl-footer button { font-size: 11px !important; padding-left: 5px !important; padding-right: 5px !important; }
+                    }
+                    .mpl-folder-missing-badge {
+                        display: inline-flex; align-items: center; gap: 2px;
+                        padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+                        background: rgba(239, 68, 68, 0.18); border: 1px solid rgba(239, 68, 68, 0.45);
+                        color: #fca5a5; flex: 0 0 auto; white-space: nowrap;
+                    }
+                    .mpl-missing-badge {
+                        display: inline-flex; align-items: center;
+                        padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 650; line-height: 1.25;
+                        background: rgba(239, 68, 68, 0.22); border: 1px solid rgba(239, 68, 68, 0.48);
+                        color: #fca5a5; flex: 0 0 auto; white-space: nowrap; letter-spacing: 0.01em;
+                    }
+                    .mpl-lora-row.mpl-lora-missing {
+                        background: rgba(239, 68, 68, 0.10) !important;
+                        border-color: rgba(239, 68, 68, 0.36) !important;
+                        border-left: 3px solid #ef4444 !important;
+                    }
+                    .mpl-lora-row.mpl-lora-missing .mpl-lora-name {
+                        color: #fca5a5 !important;
                     }
                     .mpl-folder-row {
                         background: var(--folder-bg, var(--folder-def-outer, var(--ma-surface)));
@@ -3763,6 +5348,15 @@ app.registerExtension({
                         header.appendChild(folderToggle);
                         header.appendChild(title);
 
+                        const _fMissingCnt = mplCountMissingInList(folder.loras || []);
+                        if (_fMissingCnt > 0) {
+                            const fMiss = document.createElement("span");
+                            fMiss.className = "mpl-folder-missing-badge";
+                            fMiss.textContent = `⚠${_fMissingCnt}`;
+                            fMiss.title = `此群组内有 ${_fMissingCnt} 个本机缺失的 LoRA`;
+                            header.appendChild(fMiss);
+                        }
+
                         const titleSpace = document.createElement("div");
                         titleSpace.className = "mpl-folder-title-space";
                         titleSpace.style.cssText = "flex:1 1 auto; min-width:8px; align-self:stretch; cursor:move;";
@@ -3858,7 +5452,14 @@ app.registerExtension({
                     const hint = document.createElement("div");
                     hint.className = "mpl-empty-hint";
                     hint.innerHTML = '<div>还没有 LoRA</div>' +
-                        '<div style="font-size:11.5px;color:#52525b;line-height:1.6;">点下方「➕ 添加 Lora」选择模型；常用组合可存为预设，在「📂预设」里一键发送。</div>';
+                        '<div style="font-size:11.5px;color:#52525b;line-height:1.6;">点下方「➕ 添加 Lora」选择模型，或 <a href="javascript:void(0)" class="mpl-empty-import-link" style="color:#818cf8;text-decoration:none;border-bottom:1px dashed rgba(129,140,248,0.5);">📋 导入 LORA 串 / 出图</a>；常用组合可存为预设。</div>';
+                    const impLink = hint.querySelector(".mpl-empty-import-link");
+                    if (impLink) {
+                        impLink.onclick = (e) => {
+                            e.stopPropagation();
+                            void this.showLoraStringModal();
+                        };
+                    }
                     container.appendChild(hint);
                 }
                 if (_prevScrollTop > 0) container.scrollTop = _prevScrollTop;
@@ -3902,6 +5503,10 @@ app.registerExtension({
 
                 const drag = (e) => {
                     if (!isDragging) return;
+                    if (!dialog.isConnected) {
+                        isDragging = false;
+                        return;
+                    }
 
                     e.preventDefault();
 
@@ -3973,18 +5578,21 @@ app.registerExtension({
 
                 titleBar.addEventListener("mousedown", dragStart);
                 titleBar.addEventListener("touchstart", dragStart);
-                document.addEventListener("mousemove", drag);
-                document.addEventListener("touchmove", drag);
-                document.addEventListener("mouseup", dragEnd);
-                document.addEventListener("touchend", dragEnd);
+                // 绑在 window 捕获阶段，先于弹窗内部 stopPropagation 执行，防止松手在弹窗内后窗口一直粘着鼠标
+                window.addEventListener("mousemove", drag, true);
+                window.addEventListener("touchmove", drag, true);
+                window.addEventListener("mouseup", dragEnd, true);
+                window.addEventListener("touchend", dragEnd, true);
+                window.addEventListener("blur", dragEnd);
                 return () => {
                     isDragging = false;
                     titleBar.removeEventListener("mousedown", dragStart);
                     titleBar.removeEventListener("touchstart", dragStart);
-                    document.removeEventListener("mousemove", drag);
-                    document.removeEventListener("touchmove", drag);
-                    document.removeEventListener("mouseup", dragEnd);
-                    document.removeEventListener("touchend", dragEnd);
+                    window.removeEventListener("mousemove", drag, true);
+                    window.removeEventListener("touchmove", drag, true);
+                    window.removeEventListener("mouseup", dragEnd, true);
+                    window.removeEventListener("touchend", dragEnd, true);
+                    window.removeEventListener("blur", dragEnd);
                 };
             };
 
@@ -4402,9 +6010,93 @@ app.registerExtension({
                 header.appendChild(title);
                 header.appendChild(deleteBtn);
 
-                // 顶部快捷信息栏（位置打开、基础模型、CivitAI 跳转、附加备注）
+                // 顶部快捷信息栏（左侧封面点击/拖入上传 + 右侧位置打开、基础模型、CivitAI 跳转、附加备注）
                 const infoSection = document.createElement("div");
-                infoSection.style.cssText = "padding:12px 20px;border-bottom:1px solid rgba(255,255,255,0.08);background:#0d0d10;display:flex;flex-direction:column;gap:8px;flex-shrink:0;";
+                infoSection.style.cssText = "padding:12px 20px;border-bottom:1px solid rgba(255,255,255,0.08);background:#0d0d10;display:flex;align-items:stretch;gap:14px;flex-shrink:0;";
+
+                const previewWrap = document.createElement("div");
+                previewWrap.style.cssText = "position:relative;flex:0 0 84px;width:84px;height:112px;border-radius:8px;overflow:hidden;border:1px dashed rgba(255,255,255,0.2);background:#151519;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:border-color .15s,background .15s;";
+                previewWrap.title = "点击或拖入图片上传 / 替换预览封面（PNG / JPG / WEBP）";
+                const previewImg = document.createElement("img");
+                previewImg.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+                const previewPlaceholder = document.createElement("div");
+                previewPlaceholder.innerHTML = '<div style="font-size:18px;margin-bottom:3px;">🖼️</div><div style="font-size:10.5px;color:#a1a1aa;line-height:1.3;">上传封面</div>';
+                previewPlaceholder.style.cssText = "text-align:center;padding:4px;display:none;";
+                const previewMask = document.createElement("div");
+                previewMask.textContent = "替换封面";
+                previewMask.style.cssText = "position:absolute;inset:0;background:rgba(0,0,0,0.58);color:#f4f4f5;font-size:11px;font-weight:600;display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity .15s;pointer-events:none;";
+                const previewInput = document.createElement("input");
+                previewInput.type = "file";
+                previewInput.accept = "image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp";
+                previewInput.style.display = "none";
+                const loadEditPreview = () => {
+                    previewPlaceholder.style.display = "none";
+                    previewImg.style.display = "block";
+                    previewImg.src = api.apiURL(`/ma/lora/image?name=${encodeURIComponent(loraName)}&w=240${mplBustSuffix(loraName)}`);
+                };
+                previewImg.onload = () => {
+                    previewWrap.style.borderStyle = "solid";
+                    previewWrap.style.borderColor = "rgba(255,255,255,0.12)";
+                    previewPlaceholder.style.display = "none";
+                };
+                previewImg.onerror = () => {
+                    previewImg.style.display = "none";
+                    previewPlaceholder.style.display = "block";
+                    previewWrap.style.borderStyle = "dashed";
+                    previewWrap.style.borderColor = "rgba(255,255,255,0.22)";
+                };
+                loadEditPreview();
+                previewWrap.onmouseenter = () => { if (previewImg.style.display !== "none") previewMask.style.opacity = "1"; };
+                previewWrap.onmouseleave = () => { previewMask.style.opacity = "0"; };
+                const uploadEditPreviewFile = async (file) => {
+                    if (!file) return;
+                    previewMask.textContent = "上传中…";
+                    previewMask.style.opacity = "1";
+                    try {
+                        const buf = await file.arrayBuffer();
+                        const resp = await api.fetchApi(`/ma/lora/upload_preview?name=${encodeURIComponent(loraName)}`, {
+                            method: "POST",
+                            headers: { "Content-Type": file.type || "application/octet-stream" },
+                            body: buf,
+                        });
+                        const data = await resp.json().catch(() => null);
+                        if (!resp.ok || !data || data.status !== "success") {
+                            throw new Error((data && data.message) || `HTTP ${resp.status}`);
+                        }
+                        mplBumpImage(loraName);
+                        loadEditPreview();
+                        try { await loadLoraImageList(); } catch (_) {}
+                        try { this.refreshLoraImageCache?.(loraName); } catch (_) {}
+                        try { this.renderEmbeddedList?.(); } catch (_) {}
+                        if (this._addLoraModal && this._addLoraModal.parentElement && this._renderContentFunc) {
+                            this._renderContentFunc(true);
+                        }
+                    } catch (err) {
+                        void mplAlert("上传预览图失败：" + (err?.message || err));
+                    } finally {
+                        previewMask.textContent = "替换封面";
+                        previewMask.style.opacity = "0";
+                        previewInput.value = "";
+                    }
+                };
+                previewWrap.onclick = (e) => { e.stopPropagation(); previewInput.click(); };
+                previewWrap.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); previewWrap.style.borderColor = "#818cf8"; };
+                previewWrap.ondragleave = (e) => { e.preventDefault(); e.stopPropagation(); previewWrap.style.borderColor = "rgba(255,255,255,0.2)"; };
+                previewWrap.ondrop = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    previewWrap.style.borderColor = "rgba(255,255,255,0.2)";
+                    const f = e.dataTransfer?.files?.[0];
+                    if (f) void uploadEditPreviewFile(f);
+                };
+                previewInput.onchange = () => {
+                    const f = previewInput.files?.[0];
+                    if (f) void uploadEditPreviewFile(f);
+                };
+                previewWrap.append(previewImg, previewPlaceholder, previewMask, previewInput);
+
+                const infoRight = document.createElement("div");
+                infoRight.style.cssText = "flex:1;min-width:0;display:flex;flex-direction:column;gap:8px;justify-content:center;";
 
                 const topActions = document.createElement("div");
                 topActions.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap;";
@@ -4469,7 +6161,7 @@ app.registerExtension({
                 };
                 metaInfoLine.append(fileSpan, baseModelSpan, recSpan, dirSpan);
                 topActions.appendChild(metaInfoLine);
-                infoSection.appendChild(topActions);
+                infoRight.appendChild(topActions);
 
                 const prevNote = String(lora.note || "");
                 const noteRow = document.createElement("div");
@@ -4486,7 +6178,8 @@ app.registerExtension({
                 noteInput.addEventListener("keydown", (e) => e.stopPropagation());
                 noteInput.addEventListener("pointerdown", (e) => e.stopPropagation());
                 noteRow.append(noteLabel, noteInput);
-                infoSection.appendChild(noteRow);
+                infoRight.appendChild(noteRow);
+                infoSection.append(previewWrap, infoRight);
                 
                 // Tab容器
                 const tabContainer = document.createElement("div");
@@ -6930,12 +8623,26 @@ app.registerExtension({
                 editBtn.addEventListener("dragstart", preventDrag);
                 del.addEventListener("dragstart", preventDrag);
                 
+                const isMissing = mplIsLoraMissing(lora.name);
+                let missingBadge = null;
+                if (isMissing) {
+                    row.classList.add("mpl-lora-missing");
+                    row.title = `⚠ 本机缺失此 LoRA：${lora.name}\n点击整行切换启用/停用 · 右键可查找下载链接或替换`;
+                    missingBadge = document.createElement("span");
+                    missingBadge.className = "mpl-missing-badge";
+                    missingBadge.textContent = "⚠缺失";
+                    missingBadge.title = `本机未找到：${lora.name}`;
+                    missingBadge.addEventListener("dragstart", preventDrag);
+                }
+
                 const actions = document.createElement("div");
                 actions.className = "mpl-lora-actions";
                 actions.append(tagBtn, editBtn, del);
 
                 row.append(
-                    thumb, sortHandle, check, name, dragArea, noteInput, weightContainer,
+                    thumb, sortHandle, check,
+                    ...(missingBadge ? [missingBadge] : []),
+                    name, dragArea, noteInput, weightContainer,
                     ...(clipBadge ? [clipBadge] : []),
                     ...(recBadge ? [recBadge] : []),
                     actions
@@ -7640,6 +9347,16 @@ app.registerExtension({
                     mkItem(many ? `爬取信息（${fetchTargets.length} 个）` : "爬取信息", () => {
                         this.showBatchEditModal(fetchTargets);
                     }, false, 'download');
+                    if (many && lora && lora.name) {
+                        mkItem("单独爬取", () => {
+                            this.showBatchEditModal([lora.name]);
+                        }, false, 'download');
+                    }
+                }
+                if (lora && lora.name && mplIsLoraMissing(lora.name)) {
+                    mkItem("🔍 查找缺失 LoRA 链接", () => {
+                        mplShowMissingLoraLinksModal([lora.name], mplBaseFamilies(lora.name), new Map());
+                    }, false, 'link');
                 }
                 mkItem("在 Civitai 打开", () => {
                     if (lora && lora.name) this.openLoraCivitai(lora.name);
@@ -7754,6 +9471,11 @@ app.registerExtension({
                     mkItem(targets.length > 1 ? `爬取信息（已选 ${targets.length} 个）` : "爬取信息", () => {
                         this.showBatchEditModal(targets);
                     }, false, 'download');
+                    if (targets.length > 1 && loraName) {
+                        mkItem("单独爬取", () => {
+                            this.showBatchEditModal([loraName]);
+                        }, false, 'download');
+                    }
                 }
                 mkItem("在 Civitai 打开", () => {
                     this.openLoraCivitai(loraName);
@@ -7804,8 +9526,10 @@ app.registerExtension({
                     let data = {};
                     try { data = await resp.json(); } catch (e) {}
                     if (data && data.ok && data.url) {
-                        toast.textContent = "已打开 Civitai";
-                        window.open(data.url, "_blank", "noopener,noreferrer");
+                        toast.textContent = data.matched_by === "search"
+                            ? "已打开 Civitai（按名字匹配）"
+                            : "已打开 Civitai";
+                        void mplOpenInDefaultBrowser(data.url);
                     } else {
                         toast.textContent = "未找到 Civitai 地址：" + ((data && data.error) || ("HTTP " + resp.status));
                     }
@@ -7966,10 +9690,18 @@ app.registerExtension({
                     let cacheTimestamp = new Date().getTime();
                     try { await mplLoadSidebar(); } catch (e) {}
                     
-                    const resp = await api.fetchApi("/ma/lora/list");
-                    const data = await resp.json();
-                    const allFiles = data.files || [];
-                    let allMtimes = data.mtimes || {};
+                    let allFiles, allMtimes;
+                    const nowTs = Date.now();
+                    if (MPL_LORA_LIST_SESSION.files && (nowTs - MPL_LORA_LIST_SESSION.t) < 30000) {
+                        allFiles = MPL_LORA_LIST_SESSION.files.slice();
+                        allMtimes = Object.assign({}, MPL_LORA_LIST_SESSION.mtimes || {});
+                    } else {
+                        const resp = await api.fetchApi("/ma/lora/list");
+                        const data = await resp.json();
+                        allFiles = (data.files || []).slice();
+                        allMtimes = Object.assign({}, data.mtimes || {});
+                        MPL_LORA_LIST_SESSION = { t: Date.now(), files: allFiles.slice(), mtimes: Object.assign({}, allMtimes) };
+                    }
                     allFiles.forEach(f => { if (allMtimes[f] === undefined) allMtimes[f] = 0; });
                     mplSetLoraNameList(allFiles);
                     
@@ -8448,18 +10180,15 @@ app.registerExtension({
                         imgBox.style.cssText = "position:absolute;top:0;left:0;width:100%;height:100%;background:#09090b;z-index:0;";
                         
                         const img = document.createElement("img");
-                        img.style.cssText = "width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity 0.25s;display:block;";
+                        img.style.cssText = "width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity 0.16s;display:block;";
                         img.loading = "lazy";
                         img.decoding = "async";
-                        const spinner = document.createElement("div"); 
-                        spinner.className = "mpl-spinner"; 
-                        imgBox.appendChild(spinner);
                         const safeName = encodeURIComponent(f);
                         img.src = api.apiURL(`/ma/lora/image?name=${safeName}&w=320${mplBustSuffix(f)}`);
-                        img.onload = () => { img.style.opacity = "1"; spinner.remove(); };
+                        img.onload = () => { img.style.opacity = "1"; };
                         img.onerror = () => {
-                            img.style.display = "none"; spinner.remove();
-                            const fallback = document.createElement("div"); 
+                            img.style.display = "none";
+                            const fallback = document.createElement("div");
                             fallback.innerHTML = "No Image";
                             fallback.style.cssText = "width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#52525b;font-size:11px;background:#111114;";
                             imgBox.appendChild(fallback);
@@ -8509,26 +10238,46 @@ app.registerExtension({
 
                     let _renderToken = 0;
                     let _pendingScrollTop = null;
-                    const appendCardsChunked = (taskList, batch = 48) => {
+                    let _lazyTasks = [];
+                    let _lazyIdx = 0;
+                    let _lazyToken = 0;
+                    const flushLazyCards = (count = 36) => {
+                        if (_lazyToken !== _renderToken || _lazyIdx >= _lazyTasks.length) return;
+                        const end = Math.min(_lazyIdx + count, _lazyTasks.length);
+                        const frag = document.createDocumentFragment();
+                        for (; _lazyIdx < end; _lazyIdx++) {
+                            const card = _lazyTasks[_lazyIdx]();
+                            if (card) frag.appendChild(card);
+                        }
+                        content.appendChild(frag);
+                    };
+                    content.addEventListener("scroll", () => {
+                        if (_lazyIdx >= _lazyTasks.length) return;
+                        if (content.scrollTop + content.clientHeight + 360 >= content.scrollHeight) {
+                            flushLazyCards(36);
+                        }
+                    }, { passive: true });
+                    const appendCardsChunked = (taskList, firstPage = 36) => {
                         const token = ++_renderToken;
-                        let idx = 0;
-                        const runBatch = () => {
-                            if (token !== _renderToken) return;
-                            const end = Math.min(idx + batch, taskList.length);
-                            const frag = document.createDocumentFragment();
-                            for (; idx < end; idx++) {
-                                const card = taskList[idx]();
-                                if (card) frag.appendChild(card);
-                            }
-                            content.appendChild(frag);
-                            if (_pendingScrollTop != null) content.scrollTop = _pendingScrollTop;
-                            if (idx < taskList.length) {
-                                requestAnimationFrame(runBatch);
-                            } else {
+                        _lazyTasks = taskList || [];
+                        _lazyIdx = 0;
+                        _lazyToken = token;
+                        flushLazyCards(firstPage);
+                        // 若需要恢复之前的滚动位置，按需补齐到可滚动高度
+                        if (_pendingScrollTop != null && _pendingScrollTop > 0) {
+                            const targetTop = _pendingScrollTop;
+                            const ensureScroll = () => {
+                                if (token !== _renderToken) return;
+                                while (_lazyIdx < _lazyTasks.length && content.scrollHeight < targetTop + content.clientHeight + 240) {
+                                    flushLazyCards(36);
+                                }
+                                content.scrollTop = targetTop;
                                 _pendingScrollTop = null;
-                            }
-                        };
-                        runBatch();
+                            };
+                            requestAnimationFrame(ensureScroll);
+                        } else {
+                            _pendingScrollTop = null;
+                        }
                     };
                     
                     const getCurrentFolder = () => {
@@ -8610,11 +10359,12 @@ app.registerExtension({
                     
                     const refreshFileList = async () => {
                         try {
-                            const resp = await api.fetchApi("/ma/lora/list");
+                            const resp = await api.fetchApi("/ma/lora/list?rescan=1");
                             const data = await resp.json();
                             const newAllFiles = data.files || [];
                             allMtimes = data.mtimes || {};
                             newAllFiles.forEach(f => { if (allMtimes[f] === undefined) allMtimes[f] = 0; });
+                            MPL_LORA_LIST_SESSION = { t: Date.now(), files: newAllFiles.slice(), mtimes: Object.assign({}, allMtimes) };
                             mplSetLoraNameList(newAllFiles);
                             
                             const newFolderTree = {};

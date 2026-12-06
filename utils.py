@@ -1033,12 +1033,11 @@ async def ma_prompt_autocomplete_batch(request):
 
     请求体：{ "queries": ["word1", "word2", ...] }
     匹配策略（按优先级）：
-    1. 精确规范化匹配（空格与 _ 等价）→ 返回中文
-    2. 前缀/后缀模糊匹配 → 查询词是 tag 的前后缀 → 返回中文
-    3. 包含匹配 → 查询词包含 tag（或被 tag 包含） → 返回中文
-    无匹配则不返回该项（前端可再走 LLM 或显示「—」）。
+    1. 用户 LLM 翻译磁盘缓存（userdata/llm_translation_cache.json）精确规范化匹配 → 优先还原用户已译文字，不被词库覆盖
+    2. 自建标签组 / 预设词库精确规范化匹配（空格与 _ 等价）→ 返回中文
+    无匹配则不返回该项（前端可再走一键翻译 / 单点 A/文，或显示「—」）。
 
-    返回：{ "results": { "<规范化key>": {"en":"...", "cn":"..."}, ... } }
+    返回：{ "results": { "<规范化key>": {"en":"...", "cn":"...", "source":"llm_cache"|"dict"}, ... } }
     已缓存的词直接跳过（前端自行维护 cnHintCache）。
     """
     try:
@@ -1059,54 +1058,40 @@ async def ma_prompt_autocomplete_batch(request):
                 if k and k not in norm_map:
                     norm_map[k] = e
 
-        # 构建英文 tag 列表（用于模糊匹配）：(norm_key, entry)
-        all_entries_for_fuzzy = list(norm_map.values())
-
-        def _fuzzy_cn(q_norm):
-            """模糊匹配：在英文 tag 列表中找最佳匹配，返回 (en, cn) 或 None。
-            优先级：等长 tag > 更长的 dict tag > 更短的 dict tag。
-            """
-            if not q_norm or not all_entries_for_fuzzy:
-                return None
-            candidates = []
-            for e in all_entries_for_fuzzy:
-                k = e.get("_en_norm_cached") or ma_normalize_en_for_tag_match(e.get("en") or "")
-                if not k or k == q_norm:
-                    continue
-                if k.startswith(q_norm) or q_norm.startswith(k):
-                    candidates.append((k, e))
-            if not candidates:
-                return None
-            # 按 tag 长度降序（更具体的 tag 优先），相等时保持插入顺序
-            candidates.sort(key=lambda x: len(x[0]), reverse=True)
-            best = candidates[0]
-            return (best[1].get("en") or "", best[1].get("cn") or "")
+        # 优先查用户 LLM 磁盘缓存，避免重开编辑器后已翻译文字被本地词库覆盖或丢失
+        llm_cache_map = _ma_get_llm_cache_map()
 
         results = {}
-        matched = 0
-        fuzzy_matched = 0
+        llm_matched = 0
+        dict_matched = 0
         total = 0
+        seen_keys = set()
         for q in queries:
             if not q or not isinstance(q, str):
                 continue
             key = ma_normalize_en_for_tag_match(q)
-            if not key:
+            if not key or key in seen_keys:
                 continue
+            seen_keys.add(key)
             total += 1
+
+            llm_hit = llm_cache_map.get(key)
+            if llm_hit and llm_hit[1]:
+                llm_matched += 1
+                results[key] = {"en": llm_hit[0], "cn": llm_hit[1], "source": "llm_cache"}
+                continue
+
             entry = norm_map.get(key)
             if entry:
-                matched += 1
-                results[key] = {"en": entry.get("en") or "", "cn": entry.get("cn") or ""}
-            else:
-                # 精确未命中，尝试模糊匹配
-                fuzzy = _fuzzy_cn(key)
-                if fuzzy:
-                    fuzzy_matched += 1
-                    results[key] = {"en": fuzzy[0], "cn": fuzzy[1]}
+                cn_val = str(entry.get("cn") or "").strip()
+                if cn_val:
+                    dict_matched += 1
+                    results[key] = {"en": entry.get("en") or "", "cn": cn_val, "source": "dict"}
 
+        hit_total = llm_matched + dict_matched
         print(
-            f"\033[32m[Magic Assistant] batch 词典匹配 | 总查询 {total} 条 | 精确命中 {matched} 条 | 模糊命中 {fuzzy_matched} 条"
-            f"{' | 全部命中' if matched + fuzzy_matched == total else f' | 未命中 {total - matched - fuzzy_matched} 条（将走 LLM）' if matched + fuzzy_matched > 0 else ''}\033[0m"
+            f"\033[32m[Magic Assistant] batch 中文查询 | 总查询 {total} 条 | LLM缓存命中 {llm_matched} 条 | 词库精确命中 {dict_matched} 条"
+            f"{' | 全部命中' if hit_total == total else f' | 未命中 {total - hit_total} 条（可走 LLM）' if total > 0 else ''}\033[0m"
         )
         return web.json_response({"results": results})
     except Exception as e:
@@ -1174,31 +1159,146 @@ def _ma_extract_json_from_llm_text(text: str) -> str:
     m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", t)
     if m:
         return m.group(1).strip()
+    # 兜底：若模型在 JSON 前后附加了说明文字，提取最外层 [...] 或 {...}
+    arr_s = t.find("[")
+    arr_e = t.rfind("]")
+    obj_s = t.find("{")
+    obj_e = t.rfind("}")
+    candidates = []
+    if arr_s != -1 and arr_e > arr_s:
+        candidates.append((arr_s, t[arr_s : arr_e + 1].strip()))
+    if obj_s != -1 and obj_e > obj_s:
+        candidates.append((obj_s, t[obj_s : obj_e + 1].strip()))
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        for _, cand in candidates:
+            try:
+                json.loads(cand)
+                return cand
+            except Exception:
+                continue
+        return candidates[0][1]
     return t
+
+
+def _ma_loose_normalize_tag(s: str) -> str:
+    """宽松归一化，用于兜底匹配 LLM 返回时偶发改写（去转义反斜杠、连字符/空格统一、去外层引号）。"""
+    if not s or not isinstance(s, str):
+        return ""
+    t = s.strip().strip('"\'`').lower()
+    t = t.replace("\\", "")
+    t = re.sub(r"[\s_\-]+", "_", t)
+    return t.strip("_")
 
 
 def _ma_parse_translate_tags_response(content: str) -> list:
     raw = _ma_extract_json_from_llm_text(content)
     data = json.loads(raw)
     if isinstance(data, dict):
-        if "items" in data:
+        if "items" in data and isinstance(data["items"], list):
             data = data["items"]
-        elif "translations" in data:
+        elif "translations" in data and isinstance(data["translations"], list):
             data = data["translations"]
-        else:
+        elif "results" in data and isinstance(data["results"], list):
+            data = data["results"]
+        elif "data" in data and isinstance(data["data"], list):
+            data = data["data"]
+        elif any(k in data for k in ("tag", "en", "cn", "zh")):
             # 单对象误返回
-            data = [data] if data else []
+            data = [data]
+        else:
+            # 兼容模型直接返回 {"tag1": "中文1", "tag2": "中文2"} 映射对象
+            kv_out = []
+            for k, v in data.items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip() if not isinstance(v, (dict, list)) else ""
+                if ks and vs:
+                    kv_out.append({"tag": ks, "cn": vs})
+            if kv_out:
+                return kv_out
+            data = []
     if not isinstance(data, list):
         raise ValueError("模型返回不是 JSON 数组")
     out = []
     for it in data:
         if not isinstance(it, dict):
             continue
-        tag = str(it.get("tag", "")).strip()
-        cn = str(it.get("cn", "")).strip()
-        if tag:
+        tag = str(
+            it.get("tag")
+            or it.get("en")
+            or it.get("source")
+            or it.get("original")
+            or ""
+        ).strip()
+        cn = str(
+            it.get("cn")
+            or it.get("zh")
+            or it.get("translation")
+            or it.get("meaning")
+            or ""
+        ).strip()
+        if tag or cn:
             out.append({"tag": tag, "cn": cn})
     return out
+
+
+def _ma_align_batch_translations(batch: list[str], parsed: list[dict]) -> dict[str, str]:
+    """将 LLM 返回的列表稳健对齐回本批输入 tag，返回 {norm_key: non_empty_cn}。"""
+    aligned: dict[str, str] = {}
+    used_indices: set[int] = set()
+
+    # 构建输入项信息
+    batch_norms = [ma_normalize_en_for_tag_match(t) for t in batch]
+    batch_looses = [_ma_loose_normalize_tag(t) for t in batch]
+
+    # 1) 精确规范化匹配
+    parsed_exact: dict[str, tuple[int, str]] = {}
+    parsed_loose: dict[str, tuple[int, str]] = {}
+    for idx, it in enumerate(parsed):
+        cn = str(it.get("cn") or "").strip()
+        if not cn:
+            continue
+        rtag = str(it.get("tag") or "").strip()
+        kn = ma_normalize_en_for_tag_match(rtag)
+        if kn and kn not in parsed_exact:
+            parsed_exact[kn] = (idx, cn)
+        kl = _ma_loose_normalize_tag(rtag)
+        if kl and kl not in parsed_loose:
+            parsed_loose[kl] = (idx, cn)
+
+    for i, norm in enumerate(batch_norms):
+        if not norm or norm in aligned:
+            continue
+        hit = parsed_exact.get(norm)
+        if hit:
+            used_indices.add(hit[0])
+            aligned[norm] = hit[1]
+
+    # 2) 宽松规范化匹配（兼容 LLM 去掉转义反斜杠、替换连字符等）
+    for i, norm in enumerate(batch_norms):
+        if not norm or norm in aligned:
+            continue
+        kl = batch_looses[i]
+        if not kl:
+            continue
+        hit = parsed_loose.get(kl)
+        if hit and hit[0] not in used_indices:
+            used_indices.add(hit[0])
+            aligned[norm] = hit[1]
+
+    # 3) 数量完全一致时，对仍未匹配的项按原始下标兜底对齐
+    if len(parsed) == len(batch):
+        for i, norm in enumerate(batch_norms):
+            if not norm or norm in aligned:
+                continue
+            if i in used_indices:
+                continue
+            cn = str(parsed[i].get("cn") or "").strip()
+            if cn:
+                used_indices.add(i)
+                aligned[norm] = cn
+
+    return aligned
 
 
 def _ma_resolve_llm_for_translate(settings: dict, llm_data: dict):
@@ -1210,6 +1310,10 @@ def _ma_resolve_llm_for_translate(settings: dict, llm_data: dict):
         k = next(iter(llm_data.keys()))
         return k, llm_data[k]
     raise ValueError("未配置 LLM：请在「设置 → 翻译」中选择配置，或点击「管理 LLM」添加。")
+
+
+_MA_LLM_TRANSLATE_BATCH_SIZE = 25
+_MA_LLM_TRANSLATE_RETRY_BATCH_SIZE = 15
 
 
 def _ma_translate_tags_llm_sync(
@@ -1224,59 +1328,44 @@ def _ma_translate_tags_llm_sync(
     # 统一 LLM 翻译逻辑：
     #
     # 正常模式（send_all=False, refresh=False）：
-    #   已在 LLM 磁盘缓存的 tag → 跳过 API；未命中 → 送 LLM → _ma_cache_put 更新该 key（LRU，不删其它条目）
+    #   已在 LLM 磁盘缓存（且中文非空）的 tag → 跳过 API；未命中 → 分批送 LLM → 写回缓存
     #
-    # 强制模式（send_all=True）：
-    #   请求内全部 tag 都送 LLM（忽略磁盘缓存命中），结果逐条写入缓存
-    #
-    # 单条刷新（refresh=True，芯片「A/文」按钮）：
-    #   仅本次请求的 tag 强制送 LLM，忽略磁盘缓存；写回时只更新对应规范化 key，不清空整个缓存文件
-    #
-    # send_all：强制翻译时，仅对「未命中 LLM 磁盘缓存」的 tag 送 LLM，已缓存的跳过（省 token）。
-    #            与正常模式的区别：正常模式按「有无中文」决定送哪些；send_all 决定「哪些已有缓存的也要重译」。
-    #            默认 True（覆盖所有）→ 实际改为「仅未命中者送 LLM，已命中者覆盖写回缓存」。
-    # refresh：芯片「A/文」在强制翻译模式下，本次 tag 无视缓存、强制送 LLM。
-    #          正常模式芯片默认 refresh=False（先查缓存）。
-    #
-    # 前端负责：正常/强制一键翻译时决定传哪些 tag（由 cnHintCache 有无中文决定）；
-    #          芯片「A/文」在「强制翻译」模式下传 refresh=True，其余默认 False。
+    # 强制模式（send_all=True）或单条强制刷新（refresh=True）：
+    #   无视磁盘缓存命中状态，请求内全部 tag 都送 LLM 重译，并将新结果覆盖写入缓存。
+    #   （cache_hit_count 记录原本已在缓存中、本次被覆盖重译的条数）
 
     cache_before_count = len(_ma_get_llm_cache())
 
-    cached_map = {}   # norm_key -> {"tag": en_raw, "cn": cn}
+    cached_map = {}      # norm_key -> {"tag": en_raw, "cn": cn}
+    touched_norms = set()
     to_translate = []
     seen_norm = set()
-    cache_hit_count = 0  # 在 refresh/send_all 下表示「若走缓存本会命中」的条数，仅用于日志
+    force_bypass_cache = bool(refresh or send_all)
+    cache_hit_count = 0
+
     for en_raw in tags:
         norm = ma_normalize_en_for_tag_match(en_raw)
         if not norm or norm in seen_norm:
             continue
         seen_norm.add(norm)
-        if refresh:
-            # 芯片强制模式：本条无视缓存，强制送 LLM
-            if _ma_cache_lookup(norm) is not None:
+        cached_cn = _ma_cache_lookup(norm)
+        if force_bypass_cache:
+            # 强制模式 / 芯片强制刷新：无视磁盘缓存，全部送 LLM 重译并覆盖缓存
+            if cached_cn is not None:
                 cache_hit_count += 1
             to_translate.append(en_raw)
-        elif send_all:
-            # 一键强制翻译：仅对「未命中缓存」的 tag 送 LLM，已命中的走缓存不占 token
-            cached_cn = _ma_cache_lookup(norm)
+        else:
             if cached_cn is not None:
                 cached_map[norm] = {"tag": en_raw, "cn": cached_cn}
+                touched_norms.add(norm)
                 cache_hit_count += 1
             else:
                 to_translate.append(en_raw)
-        else:
-            cached_cn = _ma_cache_lookup(norm)
-            if cached_cn is not None:
-                cached_map[norm] = {"tag": en_raw, "cn": cached_cn}
-            else:
-                to_translate.append(en_raw)
 
-    if not refresh and not send_all:
-        cache_hit_count = len(cached_map)
-
-    # 全命中 LLM 缓存 → 直接跳过 LLM（正常 / send_all / refresh 都可能提前 return）
+    # 全命中 LLM 缓存 → 直接跳过 LLM
     if not to_translate:
+        if touched_norms:
+            _ma_cache_put_many([], touch_norms=touched_norms)
         all_items = list(cached_map.values())
         print(
             f"\033[35m[Magic Assistant] LLM 翻译{'【强制模式】' if send_all else ''}"
@@ -1295,7 +1384,7 @@ def _ma_translate_tags_llm_sync(
             "llm_batch_size": 0,
         }
 
-    # —— 调用 LLM ——
+    # —— 调用 LLM（分批 + 漏翻自动补翻）——
     llm_data = MagicUtils.get_llm_config()
     profile, active = _ma_resolve_llm_for_translate(settings, llm_data)
     base_url = (active.get("base_url") or "").strip().rstrip("/")
@@ -1304,42 +1393,91 @@ def _ma_translate_tags_llm_sync(
     if not base_url or not api_key:
         raise ValueError(f"LLM 配置「{profile}」缺少 base_url 或 api_key")
 
-    items_json = json.dumps(to_translate, ensure_ascii=False)
-    user_msg = (
-        "以下为需要翻译的英文 tag 列表（JSON 数组）。请严格按系统说明返回 JSON 数组；"
-        "每个对象的 tag 字段必须与下列数组中对应下标的字符串完全一致（逐字一致，含空格与标点）。\n\n"
-        f"输入列表（共 {len(to_translate)} 条）：\n{items_json}"
-    )
-    messages = [
-        {"role": "system", "content": MA_TRANSLATE_TAGS_SYSTEM},
-        {"role": "user", "content": user_msg},
-    ]
-    content, usage = _ma_openai_chat_completions_sync(
-        base_url, api_key, model, messages, temperature=0.2, timeout=180,
-    )
-    parsed = _ma_parse_translate_tags_response(content)
-
     if chip_single and tags:
         qnote = f" | 队列剩余 {queue_waiting} 条" if queue_waiting is not None and queue_waiting >= 0 else ""
         t0 = (tags[0] or "")[:72]
         print(f"\033[35m[Magic Assistant] 芯片单条 LLM 开始{qnote} | tag={t0!r}\033[0m")
 
-    # 新结果写入缓存：仅更新本条目的规范化 key（LRU），不整文件覆盖
-    for it in parsed:
-        _ma_cache_put(it.get("tag") or "", it.get("cn") or "")
+    total_pt = 0
+    total_ct = 0
+    total_tt = 0
+    total_parsed_raw = 0
+    aligned_by_norm: dict[str, str] = {}
+
+    def _request_chunk(chunk: list[str]) -> dict[str, str]:
+        nonlocal total_pt, total_ct, total_tt, total_parsed_raw
+        items_json = json.dumps(chunk, ensure_ascii=False)
+        user_msg = (
+            "以下为需要翻译的英文 tag 列表（JSON 数组）。请严格按系统说明返回 JSON 数组；"
+            "必须逐条翻译全部条目、不可遗漏任何一条；"
+            "每个对象的 tag 字段必须与下列数组中对应下标的字符串完全一致（逐字一致，含空格与标点）。\n\n"
+            f"输入列表（共 {len(chunk)} 条）：\n{items_json}"
+        )
+        messages = [
+            {"role": "system", "content": MA_TRANSLATE_TAGS_SYSTEM},
+            {"role": "user", "content": user_msg},
+        ]
+        content, usage = _ma_openai_chat_completions_sync(
+            base_url, api_key, model, messages, temperature=0.2, timeout=180,
+        )
+        total_pt += int(usage.get("prompt_tokens") or 0)
+        total_ct += int(usage.get("completion_tokens") or 0)
+        total_tt += int(usage.get("total_tokens") or 0)
+        parsed = _ma_parse_translate_tags_response(content)
+        total_parsed_raw += len(parsed)
+        return _ma_align_batch_translations(chunk, parsed)
+
+    def _run_chunks_with_split_fallback(items_to_run: list[str], batch_size: int):
+        for i in range(0, len(items_to_run), batch_size):
+            chunk = items_to_run[i : i + batch_size]
+            try:
+                got = _request_chunk(chunk)
+                aligned_by_norm.update(got)
+            except Exception as chunk_err:
+                # 若整批 JSON 解析失败且批次较大，拆成两半重试，避免整批丢失
+                if len(chunk) >= 6:
+                    mid = len(chunk) // 2
+                    for sub in (chunk[:mid], chunk[mid:]):
+                        try:
+                            got = _request_chunk(sub)
+                            aligned_by_norm.update(got)
+                        except Exception as sub_err:
+                            print(f"\033[33m[Magic Assistant] LLM 子批翻译失败（{len(sub)}条）: {sub_err}\033[0m")
+                elif len(items_to_run) == len(chunk):
+                    # 只有唯一一批（如单条或小列表）且彻底失败时抛出，让前端提示错误
+                    raise chunk_err
+                else:
+                    print(f"\033[33m[Magic Assistant] LLM 分批翻译失败（{len(chunk)}条）: {chunk_err}\033[0m")
+
+    # 第 1 轮：按每批 25 条翻译
+    _run_chunks_with_split_fallback(to_translate, _MA_LLM_TRANSLATE_BATCH_SIZE)
+
+    # 第 2 轮：对第 1 轮被模型漏翻/未对齐的条目自动小批补翻 1 次
+    missing_after_r1 = [
+        en_raw
+        for en_raw in to_translate
+        if ma_normalize_en_for_tag_match(en_raw) not in aligned_by_norm
+    ]
+    if missing_after_r1 and not chip_single:
+        print(
+            f"\033[33m[Magic Assistant] LLM 批量翻译首轮遗漏 {len(missing_after_r1)}/{len(to_translate)} 条，自动发起补翻…\033[0m"
+        )
+        try:
+            _run_chunks_with_split_fallback(missing_after_r1, _MA_LLM_TRANSLATE_RETRY_BATCH_SIZE)
+        except Exception as retry_err:
+            print(f"\033[33m[Magic Assistant] LLM 补翻异常: {retry_err}\033[0m")
+
+    # 新结果统一以输入原始 en_raw 为键写入缓存（只写非空中文，一次原子落盘）
+    pairs_to_cache = []
+    for en_raw in to_translate:
+        norm = ma_normalize_en_for_tag_match(en_raw)
+        cn = aligned_by_norm.get(norm)
+        if norm and cn:
+            pairs_to_cache.append((en_raw, cn))
+    _ma_cache_put_many(pairs_to_cache, touch_norms=touched_norms)
     cache_after_count = len(_ma_get_llm_cache())
 
-    pt = usage.get("prompt_tokens", 0)
-    ct = usage.get("completion_tokens", 0)
-    tt = usage.get("total_tokens", 0)
-
-    parsed_by_norm = {}
-    for it in parsed:
-        kn = ma_normalize_en_for_tag_match(str(it.get("tag") or ""))
-        if kn:
-            parsed_by_norm[kn] = it
-
-    # 合并：按 tags 原始顺序，全部 tag 都出现
+    # 合并：按 tags 原始顺序返回（tag 字段始终保持原始 en_raw，确保前端 cnHintCache 100% 精确命中）
     seen_norm2 = set()
     merged = []
     for en_raw in tags:
@@ -1347,15 +1485,15 @@ def _ma_translate_tags_llm_sync(
         if not norm or norm in seen_norm2:
             continue
         seen_norm2.add(norm)
-        if norm in parsed_by_norm:
-            merged.append(parsed_by_norm[norm])
+        if norm in aligned_by_norm:
+            merged.append({"tag": en_raw, "cn": aligned_by_norm[norm]})
         elif norm in cached_map:
             merged.append(cached_map[norm])
 
     if refresh:
         hit_note = f"磁盘缓存本可命中 {cache_hit_count} 条（已强制重译本条）" if cache_hit_count else ""
     elif send_all:
-        hit_note = f"LLM 缓存命中 {cache_hit_count} 条（已跳过 API）" if cache_hit_count else ""
+        hit_note = f"原 LLM 缓存 {cache_hit_count} 条已覆盖重译" if cache_hit_count else ""
     else:
         hit_note = f"LLM 缓存命中 {cache_hit_count} 条（跳过 LLM）" if cache_hit_count else ""
 
@@ -1369,8 +1507,8 @@ def _ma_translate_tags_llm_sync(
         f"\033[36m[Magic Assistant] LLM 翻译{mode_tag}"
         f"| profile={profile} | model={model} | "
         f"{hit_note + ' | ' if hit_note else ''}"
-        f"本次 LLM 请求 {len(to_translate)} 条 → 解析 {len(parsed)} 条 | "
-        f"tokens: prompt={pt} completion={ct} total={tt} | "
+        f"本次 LLM 请求 {len(to_translate)} 条 → 对齐成功 {len(aligned_by_norm)} 条（原始解析 {total_parsed_raw} 条） | "
+        f"tokens: prompt={total_pt} completion={total_ct} total={total_tt} | "
         f"缓存累计 {cache_after_count} 条\033[0m"
     )
 
@@ -1384,7 +1522,8 @@ def _ma_translate_tags_llm_sync(
         "send_all": send_all,
         "refresh": refresh,
         "llm_batch_size": len(to_translate),
-        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt},
+        "llm_aligned_count": len(aligned_by_norm),
+        "usage": {"prompt_tokens": total_pt, "completion_tokens": total_ct, "total_tokens": total_tt},
     }
 
 
@@ -1455,8 +1594,8 @@ async def ma_translate_tags_llm_route(request):
             continue
         seen.add(k)
         uniq.append(t)
-    if len(uniq) > 200:
-        uniq = uniq[:200]
+    if len(uniq) > 1000:
+        uniq = uniq[:1000]
     if not uniq:
         return web.json_response({"status": "error", "message": "没有有效的 tag"}, status=400)
     settings = MagicUtils._load_settings()
@@ -1655,7 +1794,7 @@ def _ma_llm_cache_path():
 
 
 def _ma_load_llm_cache() -> list:
-    """从磁盘加载 LLM 翻译缓存（按 timestamp 升序）。"""
+    """从磁盘加载 LLM 翻译缓存（按 timestamp 升序，自动过滤空译文脏数据）。"""
     path = _ma_llm_cache_path()
     if not os.path.isfile(path):
         return []
@@ -1664,11 +1803,14 @@ def _ma_load_llm_cache() -> list:
             data = json.load(f)
         if not isinstance(data, list):
             return []
-        # 过滤脏数据
+        # 过滤脏数据（含空串译文）
         out = []
         for it in data:
             if isinstance(it, dict) and isinstance(it.get("en"), str) and isinstance(it.get("cn"), str):
-                out.append({"en": it["en"], "cn": it["cn"], "timestamp": float(it.get("timestamp", 0))})
+                en_s = it["en"].strip()
+                cn_s = it["cn"].strip()
+                if en_s and cn_s:
+                    out.append({"en": en_s, "cn": cn_s, "timestamp": float(it.get("timestamp", 0))})
         return out
     except Exception:
         return []
@@ -1701,32 +1843,87 @@ def _ma_get_llm_cache() -> list:
     return _MA_LLM_CACHE
 
 
-def _ma_cache_lookup(norm_key: str) -> str | None:
-    """按规范化 key（空格→_ 小写）查找缓存 cn，找不到返回 None。"""
+def _ma_get_llm_cache_map() -> dict[str, tuple[str, str]]:
+    """返回 {norm_key: (en, cn)} 快照（仅含非空译文，后面的新条目覆盖旧条目）。"""
     cache = _ma_get_llm_cache()
-    for it in cache:
-        if ma_normalize_en_for_tag_match(it["en"]) == norm_key:
-            return it["cn"]
+    out: dict[str, tuple[str, str]] = {}
+    with _MA_LLM_CACHE_LOCK:
+        for it in cache:
+            cn = str(it.get("cn") or "").strip()
+            en = str(it.get("en") or "").strip()
+            if not en or not cn:
+                continue
+            k = ma_normalize_en_for_tag_match(en)
+            if k:
+                out[k] = (en, cn)
+    return out
+
+
+def _ma_cache_lookup(norm_key: str) -> str | None:
+    """按规范化 key（空格→_ 小写）查找非空缓存 cn，找不到或为空串返回 None。"""
+    if not norm_key:
+        return None
+    cache = _ma_get_llm_cache()
+    with _MA_LLM_CACHE_LOCK:
+        for it in reversed(cache):
+            if ma_normalize_en_for_tag_match(it["en"]) == norm_key:
+                cn = str(it.get("cn") or "").strip()
+                return cn if cn else None
     return None
 
 
-def _ma_cache_put(en_raw: str, cn: str):
-    """把一对 en→cn 写入缓存；超过上限时删除最早的 LRU 条目。"""
+def _ma_cache_put_many(pairs: list[tuple[str, str]], touch_norms: set[str] | None = None):
+    """线程安全地批量写入/更新 (en_raw, cn) 并刷新命中的 LRU 条目，仅落盘一次。"""
+    global _MA_LLM_CACHE
+    clean_pairs: list[tuple[str, str, str]] = []
+    seen_new: dict[str, int] = {}
+    for en_raw, cn in pairs:
+        en_s = str(en_raw or "").strip()
+        cn_s = str(cn or "").strip()
+        norm_key = ma_normalize_en_for_tag_match(en_s)
+        if not norm_key or not cn_s:
+            continue
+        if norm_key in seen_new:
+            clean_pairs[seen_new[norm_key]] = (norm_key, en_s, cn_s)
+        else:
+            seen_new[norm_key] = len(clean_pairs)
+            clean_pairs.append((norm_key, en_s, cn_s))
+
+    touch_set = set(touch_norms or ()) - set(seen_new.keys())
+    if not clean_pairs and not touch_set:
+        return
+
     cache = _ma_get_llm_cache()
-    norm_key = ma_normalize_en_for_tag_match(en_raw)
-    # 先删掉已有的同规范化 key（旧条目）
-    cache[:] = [
-        it
-        for it in cache
-        if ma_normalize_en_for_tag_match(it["en"]) != norm_key
-    ]
-    cache.append({"en": en_raw, "cn": cn, "timestamp": time.time()})
+    now = time.time()
     limit = _ma_llm_cache_max()
-    if len(cache) > limit:
-        cache[:] = cache[-limit:]
     with _MA_LLM_CACHE_LOCK:
+        new_keys = set(seen_new.keys())
+        touched_items = []
+        kept = []
+        for it in cache:
+            k = ma_normalize_en_for_tag_match(it.get("en") or "")
+            if not k or not str(it.get("cn") or "").strip():
+                continue
+            if k in new_keys:
+                continue
+            if k in touch_set:
+                touched_items.append({"en": it["en"], "cn": it["cn"], "timestamp": now})
+                continue
+            kept.append(it)
+        kept.extend(touched_items)
+        for _, en_s, cn_s in clean_pairs:
+            kept.append({"en": en_s, "cn": cn_s, "timestamp": now})
+        if len(kept) > limit:
+            kept = kept[-limit:]
+        cache[:] = kept
         _MA_LLM_CACHE = cache
-    _ma_save_llm_cache(cache)
+        snapshot = list(cache)
+    _ma_save_llm_cache(snapshot)
+
+
+def _ma_cache_put(en_raw: str, cn: str):
+    """把一对非空 en→cn 写入缓存；超过上限时删除最早的 LRU 条目。"""
+    _ma_cache_put_many([(en_raw, cn)])
 
 
 def _ma_split_prompt_line_segments(line: str) -> list[str]:
@@ -1735,6 +1932,32 @@ def _ma_split_prompt_line_segments(line: str) -> list[str]:
         return []
     parts = re.split(r"[,，、]", str(line))
     return [p.strip() for p in parts if p.strip()]
+
+
+def _ma_core_tag_for_cn_lookup(raw: str) -> str:
+    """与前端 magicCoreTagForCnLookup 一致：去前导 !、最外层 (tag:权重) 和 () [] {}。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    while s.startswith("!"):
+        s = s[1:].strip()
+    for _ in range(8):
+        m = re.match(r"^\((.+):([\d.]+)\)$", s)
+        if m:
+            s = m.group(1).strip()
+            continue
+        break
+    prev = None
+    for _ in range(32):
+        if s == prev:
+            break
+        prev = s
+        for pat in (r"^\((.+)\)$", r"^\[(.+)\]$", r"^\{(.+)\}$"):
+            m = re.match(pat, s)
+            if m:
+                s = m.group(1).strip()
+                break
+    return s.strip()
 
 
 def ma_seed_llm_cache_from_translate_line(source_zh: str, en_line: str) -> int:
@@ -1754,23 +1977,21 @@ def ma_seed_llm_cache_from_translate_line(source_zh: str, en_line: str) -> int:
     if not en_parts:
         return 0
     cn_max = 240
-    n = 0
+    pairs: list[tuple[str, str]] = []
     if len(en_parts) == 1:
-        en_raw = en_parts[0]
-        norm = ma_normalize_en_for_tag_match(en_raw)
-        if norm:
-            _ma_cache_put(en_raw, zh[:cn_max])
-            n = 1
-        return n
-    if len(zh_parts) == len(en_parts):
+        en_core = _ma_core_tag_for_cn_lookup(en_parts[0])
+        if ma_normalize_en_for_tag_match(en_core):
+            pairs.append((en_core, zh[:cn_max]))
+    elif len(zh_parts) == len(en_parts):
         for en_raw, cn_raw in zip(en_parts, zh_parts):
-            norm = ma_normalize_en_for_tag_match(en_raw)
-            if not norm:
+            en_core = _ma_core_tag_for_cn_lookup(en_raw)
+            if not ma_normalize_en_for_tag_match(en_core):
                 continue
             cn_use = (cn_raw or "").strip()[:cn_max] or zh[:cn_max]
-            _ma_cache_put(en_raw, cn_use)
-            n += 1
-    return n
+            pairs.append((en_core, cn_use))
+    if pairs:
+        _ma_cache_put_many(pairs)
+    return len(pairs)
 
 
 @PromptServer.instance.routes.post("/ma/llm_translation_cache/seed_from_line")
@@ -2781,9 +3002,9 @@ async def check_update(request):
         
         if test_mode:
             # 测试模式：返回模拟的更新数据
-            current_version = "1.5.0"
+            current_version = "1.5.1"
             # 模拟一个更新的版本
-            latest_version = "1.5.0"
+            latest_version = "1.5.1"
             has_update = True
             
             # 读取本地 README 文件作为测试数据
@@ -2816,7 +3037,7 @@ async def check_update(request):
             })
         
         # 正常模式：从 GitHub 获取
-        current_version = "1.5.0"  # Current version / 当前版本号
+        current_version = "1.5.1"  # Current version / 当前版本号
         repo_url = "https://api.github.com/repos/shigjfg/ComfyUI-Magic-Assistant"
         
         async with aiohttp.ClientSession() as session:
@@ -2891,7 +3112,7 @@ async def check_update(request):
         })
     except Exception as e:
         return web.json_response({
-            "current_version": "1.5.0",
+            "current_version": "1.5.1",
             "latest_version": None,
             "has_update": False,
             "update_info": "",

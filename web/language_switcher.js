@@ -613,7 +613,140 @@ const loraLoaderTranslations = {
     "另存当前配色为预设": { zh: "另存当前配色为预设", en: "Save Current as Preset" },
     "预设方案列表": { zh: "预设方案列表", en: "Color Presets" },
     "当前使用": { zh: "当前使用", en: "Active" },
-    "LoRA 行（选中）": { zh: "LoRA 行（选中）", en: "LoRA Row (Selected)" }
+    "LoRA 行（选中）": { zh: "LoRA 行（选中）", en: "LoRA Row (Selected)" },
+    // V1.5.1：导入 LORA 串（拖图/工作流）、提示词与采样参数抓取、缺失寻链、封面上传与列表增强
+    "保持原名（不匹配）": { zh: "保持原名（不匹配）", en: "Keep Original Name (No Match)" },
+    "原始名称：": { zh: "原始名称：", en: "Original name: " },
+    "以下名称没有精确匹配。请确认推荐项，或改选其它本地文件；选择“保持原名称”则按原样加入。": {
+        zh: "以下名称没有精确匹配。请确认推荐项，或改选其它本地文件；选择“保持原名称”则按原样加入。",
+        en: "The following names have no exact match. Confirm a suggestion or choose another local file; choose \"Keep Original Name\" to add as-is."
+    },
+    "支持粘贴 <lora:名称:模型权重:CLIP权重>，或直接拖入 ComfyUI 出图（PNG / WebP / JPG）与工作流 .json（支持 WeiLin 堆、自动忽略静音/旁路节点与未接线节点）。": {
+        zh: "支持粘贴 <lora:名称:模型权重:CLIP权重>，或直接拖入 ComfyUI 出图（PNG / WebP / JPG）与工作流 .json（支持 WeiLin 堆、自动忽略静音/旁路节点与未接线节点）。",
+        en: "Paste <lora:name:model_weight:clip_weight> or drop ComfyUI images (PNG / WebP / JPG) and workflow .json files (supports WeiLin stacks; ignores muted/bypassed/disconnected nodes)."
+    },
+    "拖入图片或工作流 .json 到这里（或点击选择，支持多选）": {
+        zh: "拖入图片或工作流 .json 到这里（或点击选择，支持多选）",
+        en: "Drop images or workflow .json files here (or click to browse, multi-select supported)"
+    },
+    "自动解析有效 LoRA、提示词与采样参数；解析后可查看原文或查找缺失 LoRA 下载链接": {
+        zh: "自动解析有效 LoRA、提示词与采样参数；解析后可查看原文或查找缺失 LoRA 下载链接",
+        en: "Automatically extracts active LoRAs, prompts, and sampling parameters; view metadata or find links for missing LoRAs after parsing"
+    },
+    "示例：<lora:style_v1:0.8:0.7> <lora:detailer:0.5>": {
+        zh: "示例：<lora:style_v1:0.8:0.7> <lora:detailer:0.5>",
+        en: "Example: <lora:style_v1:0.8:0.7> <lora:detailer:0.5>"
+    },
+    "新建群组名：": { zh: "新建群组名：", en: "New group name: " },
+    "留空则直接添加到根列表": { zh: "留空则直接添加到根列表", en: "Leave blank to add directly to root list" },
+    "添加到：": { zh: "添加到：", en: "Add to: " },
+    "📝 提示词抓取": { zh: "📝 提示词抓取", en: "📝 Extracted Prompts" },
+    "查看从图片/工作流中提取的正负提示词原文": { zh: "查看从图片/工作流中提取的正负提示词原文", en: "View positive & negative prompts extracted from the image/workflow" },
+    "⚙ 采样参数抓取": { zh: "⚙ 采样参数抓取", en: "⚙ Sampling Params" },
+    "查看从图片/工作流中提取的采样参数": { zh: "查看从图片/工作流中提取的采样参数", en: "View sampling parameters extracted from the image/workflow" },
+    "🔍 查找缺失 LoRA 链接": { zh: "🔍 查找缺失 LoRA 链接", en: "🔍 Find Missing LoRA Links" },
+    "从 RED / Civitai 检索未定位 LoRA 的下载链接": { zh: "从 RED / Civitai 检索未定位 LoRA 的下载链接", en: "Search RED / Civitai for download links of unresolved LoRAs" },
+    "请粘贴 LORA 串或拖入图片 / 工作流 .json 进行解析": {
+        zh: "请粘贴 LORA 串或拖入图片 / 工作流 .json 进行解析",
+        en: "Paste a LORA string or drop an image / workflow .json to parse"
+    },
+    "所有 LoRA 已在本机定位，没有缺失项。": { zh: "所有 LoRA 已在本机定位，没有缺失项。", en: "All LoRAs were located locally; none are missing." },
+    "⏳ 正在读取文件元数据并解析 LoRA…": { zh: "⏳ 正在读取文件元数据并解析 LoRA…", en: "⏳ Reading file metadata and parsing LoRAs…" },
+    "已读取元数据，但未在生效采样链中检测到 LoRA。提示词与采样参数仍可点击下方按钮查看。": {
+        zh: "已读取元数据，但未在生效采样链中检测到 LoRA。提示词与采样参数仍可点击下方按钮查看。",
+        en: "Metadata read, but no active LoRA was detected in the sampling chain. You can still view prompts and sampling parameters below."
+    },
+    "存在未定位的 LoRA": { zh: "存在未定位的 LoRA", en: "Unresolved LoRAs Found" },
+    "确认加入": { zh: "确认加入", en: "Add Anyway" },
+    "返回查找": { zh: "返回查找", en: "Back to Search" },
+    "没有可加入的 LoRA": { zh: "没有可加入的 LoRA", en: "No LoRAs to add" },
+    "CLIP 跟随模型权重\n右键改为自定义": { zh: "CLIP 跟随模型权重\n右键改为自定义", en: "CLIP follows model weight\nRight-click to customize" },
+    "CLIP 自定义权重\n右键恢复跟随": { zh: "CLIP 自定义权重\n右键恢复跟随", en: "Custom CLIP weight\nRight-click to follow model" },
+    "单击修改模型权重": { zh: "单击修改模型权重", en: "Click to edit model weight" },
+    // 提示词抓取 & 采样参数抓取弹窗
+    "正向提示词": { zh: "正向提示词", en: "Positive Prompt" },
+    "负向提示词": { zh: "负向提示词", en: "Negative Prompt" },
+    "经 ConditioningZeroOut 置零，实际生效为空": { zh: "经 ConditioningZeroOut 置零，实际生效为空", en: "Zeroed by ConditioningZeroOut (effectively empty)" },
+    "负向提示词（经 ConditioningZeroOut 置零，实际生效为空）": {
+        zh: "负向提示词（经 ConditioningZeroOut 置零，实际生效为空）",
+        en: "Negative Prompt (Zeroed by ConditioningZeroOut, effectively empty)"
+    },
+    "（无）": { zh: "（无）", en: "(None)" },
+    "复制": { zh: "复制", en: "Copy" },
+    "已复制": { zh: "已复制", en: "Copied" },
+    "复制全部参数": { zh: "复制全部参数", en: "Copy All Params" },
+    "A1111 参数": { zh: "A1111 参数", en: "A1111 Parameters" },
+    "元数据": { zh: "元数据", en: "Metadata" },
+    "连线追源": { zh: "连线追源", en: "Traced via Link" },
+    "步数": { zh: "步数", en: "Steps" },
+    "步数:": { zh: "步数:", en: "Steps:" },
+    "重绘幅度": { zh: "重绘幅度", en: "Denoise" },
+    "重绘幅度:": { zh: "重绘幅度:", en: "Denoise:" },
+    "采样器": { zh: "采样器", en: "Sampler" },
+    "采样器:": { zh: "采样器:", en: "Sampler:" },
+    "调度器": { zh: "调度器", en: "Scheduler" },
+    "调度器:": { zh: "调度器:", en: "Scheduler:" },
+    "起始步": { zh: "起始步", en: "Start Step" },
+    "起始步:": { zh: "起始步:", en: "Start Step:" },
+    "结束步": { zh: "结束步", en: "End Step" },
+    "结束步:": { zh: "结束步:", en: "End Step:" },
+    "加噪": { zh: "加噪", en: "Add Noise" },
+    "加噪:": { zh: "加噪:", en: "Add Noise:" },
+    "模型": { zh: "模型", en: "Model" },
+    "模型:": { zh: "模型:", en: "Model:" },
+    "分辨率": { zh: "分辨率", en: "Resolution" },
+    "分辨率:": { zh: "分辨率:", en: "Resolution:" },
+    // 查找缺失 LoRA 链接弹窗
+    "各站手动搜索：": { zh: "各站手动搜索：", en: "Manual search: " },
+    "RED站": { zh: "RED站", en: "Civitai RED" },
+    "C站": { zh: "C站", en: "Civitai" },
+    "魔塔": { zh: "魔塔", en: "ModelScope" },
+    "抱脸": { zh: "抱脸", en: "HuggingFace" },
+    "正在检索 RED / Civitai 候选…": { zh: "正在检索 RED / Civitai 候选…", en: "Searching RED / Civitai candidates…" },
+    "未自动匹配到高置信候选，可使用下方各站手动搜索。": {
+        zh: "未自动匹配到高置信候选，可使用下方各站手动搜索。",
+        en: "No high-confidence match found automatically. Try the manual search links below."
+    },
+    "100% 同名": { zh: "100% 同名", en: "100% Exact" },
+    "打开模型页": { zh: "打开模型页", en: "Open Page" },
+    "复制链接": { zh: "复制链接", en: "Copy Link" },
+    "直下": { zh: "直下", en: "Download" },
+    // 节点列表缺失标记、空列表引导、封面上传与右键菜单
+    "⚠缺失": { zh: "⚠缺失", en: "⚠Missing" },
+    "单独爬取": { zh: "单独爬取", en: "Fetch Single" },
+    "已打开 Civitai": { zh: "已打开 Civitai", en: "Opened on Civitai" },
+    "已打开 Civitai（按名字匹配）": { zh: "已打开 Civitai（按名字匹配）", en: "Opened on Civitai (matched by name)" },
+    "点下方「➕ 添加 Lora」选择模型，或": { zh: "点下方「➕ 添加 Lora」选择模型，或", en: "Click \"➕ Add Lora\" below to pick models, or" },
+    "📋 导入 LORA 串 / 出图": { zh: "📋 导入 LORA 串 / 出图", en: "📋 Import LORA String / Image" },
+    "；常用组合可存为预设。": { zh: "；常用组合可存为预设。", en: "; save frequent combos as presets." },
+    "点击或拖入图片上传 / 替换预览封面（PNG / JPG / WEBP）": {
+        zh: "点击或拖入图片上传 / 替换预览封面（PNG / JPG / WEBP）",
+        en: "Click or drop an image to upload / replace cover (PNG / JPG / WEBP)"
+    },
+    "上传封面": { zh: "上传封面", en: "Upload Cover" },
+    "替换封面": { zh: "替换封面", en: "Replace Cover" },
+    "上传中…": { zh: "上传中…", en: "Uploading…" },
+    // 后端透出错误与状态文案
+    "这张图里没有生成参数（可能被清理过元数据，或不是 ComfyUI / WebUI 出的图）": {
+        zh: "这张图里没有生成参数（可能被清理过元数据，或不是 ComfyUI / WebUI 出的图）",
+        en: "No generation metadata found in this image (it may have been stripped or not generated by ComfyUI / WebUI)"
+    },
+    "未读取到生成参数": { zh: "未读取到生成参数", en: "No generation parameters found" },
+    "不是有效的 JSON": { zh: "不是有效的 JSON", en: "Invalid JSON" },
+    "文件内容为空": { zh: "文件内容为空", en: "File is empty" },
+    "文件超过 40MB": { zh: "文件超过 40MB", en: "File exceeds 40MB" },
+    "不是可识别的图片": { zh: "不是可识别的图片", en: "Unrecognized image file" },
+    "不是可识别的图片文件": { zh: "不是可识别的图片文件", en: "Unrecognized image file" },
+    "缺少 name 参数": { zh: "缺少 name 参数", en: "Missing name parameter" },
+    "图片内容为空": { zh: "图片内容为空", en: "Image is empty" },
+    "图片不能超过 20MB": { zh: "图片不能超过 20MB", en: "Image cannot exceed 20MB" },
+    "仅支持 PNG / JPG / WEBP": { zh: "仅支持 PNG / JPG / WEBP", en: "Only PNG / JPG / WEBP are supported" },
+    "预览图已更新": { zh: "预览图已更新", en: "Preview image updated" },
+    "不允许的链接地址": { zh: "不允许的链接地址", en: "URL not allowed" },
+    "Civitai 未找到匹配的模型（可能非公开或哈希未收录）": {
+        zh: "Civitai 未找到匹配的模型（可能非公开或哈希未收录）",
+        en: "No matching model found on Civitai (may be private or hash not indexed)"
+    }
 };
 
 // 节点翻译映射表 - Magic SDNQ Loader & Sampler
@@ -1445,6 +1578,8 @@ const magicPromptBoxTranslations = {
     " 条…": { zh: " 条…", en: " items..." },
     "✅ 已更新 ": { zh: "✅ 已更新 ", en: "✅ Updated " },
     " 条中文": { zh: " 条中文", en: " Chinese translations" },
+    "（仍有 ": { zh: "（仍有 ", en: " (" },
+    " 条未返回）": { zh: " 条未返回）", en: " items not returned)" },
     "【强制翻译】本次 LLM ": { zh: "【强制翻译】本次 LLM ", en: "[Force Translate] LLM " },
     " 条": { zh: " 条", en: " items" },
     "（其中 ": { zh: "（其中 ", en: "(of which " },
@@ -2329,6 +2464,108 @@ function translateText(text, lang, nodeType = null) {
         const errorMsg = loraDetectAlertMatch[1];
         if (lang === "en") {
             return `LoRA Scan: ${errorMsg}`;
+        }
+        return text;
+    }
+
+    // V1.5.1：查找缺失 LoRA 链接标题/按钮动态计数
+    const missingLinksTotalMatch = text.match(/^🔍 查找缺失 LoRA 链接（共\s*(\d+)\s*个）$/);
+    if (missingLinksTotalMatch) {
+        return lang === "en" ? `🔍 Find Missing LoRA Links (${missingLinksTotalMatch[1]} total)` : text;
+    }
+    const missingLinksBtnMatch = text.match(/^🔍 查找缺失 LoRA 链接（(\d+)）$/);
+    if (missingLinksBtnMatch) {
+        return lang === "en" ? `🔍 Find Missing LoRA Links (${missingLinksBtnMatch[1]})` : text;
+    }
+
+    // V1.5.1：导入 LORA 串目标节点选项 `#1 Power LoRA（2组/5项）`
+    const targetNodeOptMatch = text.match(/^(#\d+\s+.+?)（(\d+)组\/(\d+)项）$/);
+    if (targetNodeOptMatch) {
+        if (lang === "en") {
+            return `${targetNodeOptMatch[1]} (${targetNodeOptMatch[2]} groups / ${targetNodeOptMatch[3]} items)`;
+        }
+        return text;
+    }
+
+    // V1.5.1：提示词抓取 / 采样参数抓取标题（含来源）
+    const metaModalTitleMatch = text.match(/^(📝 提示词抓取|⚙ 采样参数抓取)（来源：(.+)）$/);
+    if (metaModalTitleMatch) {
+        if (lang === "en") {
+            const head = metaModalTitleMatch[1] === "📝 提示词抓取" ? "📝 Extracted Prompts" : "⚙ Sampling Params";
+            const src = translateText(metaModalTitleMatch[2], lang, nodeType);
+            return `${head} (Source: ${src})`;
+        }
+        return text;
+    }
+
+    // V1.5.1：采样段标题 `采样段 #1 · KSampler`
+    const samplerSegMatch = text.match(/^采样段\s*#(\d+)\s*·\s*(.+)$/);
+    if (samplerSegMatch) {
+        return lang === "en" ? `Sampling Pass #${samplerSegMatch[1]} · ${samplerSegMatch[2]}` : text;
+    }
+
+    // V1.5.1：LORA 串解析统计行
+    const loraParseStatMatch = text.match(/^解析到\s*(\d+)\s*个 LoRA，本机定位\s*(\d+)\s*个(?:，缺失\s*(\d+)\s*个)?(?:；近似匹配\s*(\d+)\s*个，加入时会确认)?$/);
+    if (loraParseStatMatch) {
+        if (lang === "en") {
+            let res = `Parsed ${loraParseStatMatch[1]} LoRA(s), ${loraParseStatMatch[2]} matched locally`;
+            if (loraParseStatMatch[3]) res += `, ${loraParseStatMatch[3]} missing`;
+            if (loraParseStatMatch[4]) res += `; ${loraParseStatMatch[4]} fuzzy match(es) to confirm`;
+            return res;
+        }
+        return text;
+    }
+
+    // V1.5.1：未定位 LoRA 二次确认弹窗正文
+    const unresolvedConfirmMatch = text.match(/^当前仍有\s*(\d+)\s*个 LoRA 未在本机找到，直接加入节点后会在列表标红并在运行时提示缺失。\s*确定继续加入吗？（也可点取消后点击「🔍 查找缺失 LoRA 链接」）$/);
+    if (unresolvedConfirmMatch) {
+        if (lang === "en") {
+            return `${unresolvedConfirmMatch[1]} LoRA(s) were not found locally. Adding them will highlight them in red and warn at runtime.\n\nContinue adding? (Or click "Back to Search" to use "🔍 Find Missing LoRA Links")`;
+        }
+        return text;
+    }
+
+    // V1.5.1：近似匹配候选相似度
+    const candidateSimMatch = text.match(/^(.+?)\s+（相似度\s*(\d+)%）$/);
+    if (candidateSimMatch) {
+        return lang === "en" ? `${candidateSimMatch[1]}  (similarity ${candidateSimMatch[2]}%)` : text;
+    }
+
+    // V1.5.1：节点列表与群组缺失提示（title）
+    const folderMissingTitleMatch = text.match(/^此群组内有\s*(\d+)\s*个本机缺失的 LoRA$/);
+    if (folderMissingTitleMatch) {
+        return lang === "en" ? `This group has ${folderMissingTitleMatch[1]} missing LoRA(s) locally` : text;
+    }
+    const rowMissingTitleMatch = text.match(/^⚠ 本机缺失此 LoRA：(.+?)\n点击整行切换启用\/停用 · 右键可查找下载链接或替换$/);
+    if (rowMissingTitleMatch) {
+        return lang === "en"
+            ? `⚠ Missing LoRA locally: ${rowMissingTitleMatch[1]}\nClick row to toggle enable/disable · Right-click to find download links or replace`
+            : text;
+    }
+    const badgeMissingTitleMatch = text.match(/^本机未找到：(.+)$/);
+    if (badgeMissingTitleMatch) {
+        return lang === "en" ? `Not found locally: ${badgeMissingTitleMatch[1]}` : text;
+    }
+
+    // V1.5.1：文件解析 / 封面上传 / Civitai 失败提示
+    const mplErrPrefixMatch = text.match(/^(解析文件失败|上传预览图失败|读取失败|未找到 Civitai 地址)[：:]\s*(.*)$/);
+    if (mplErrPrefixMatch) {
+        if (lang === "en") {
+            const headMap = {
+                "解析文件失败": "Failed to parse file",
+                "上传预览图失败": "Failed to upload preview image",
+                "读取失败": "Failed to read",
+                "未找到 Civitai 地址": "Civitai URL not found",
+            };
+            const tail = mplErrPrefixMatch[2] ? translateText(mplErrPrefixMatch[2], lang, nodeType) : "";
+            return `${headMap[mplErrPrefixMatch[1]] || mplErrPrefixMatch[1]}: ${tail}`;
+        }
+        return text;
+    }
+    const perFileErrMatch = text.match(/^(.+?)：(不是有效的 JSON|未读取到生成参数|文件内容为空|文件超过 40MB|不是可识别的图片|这张图里没有生成参数.*)$/);
+    if (perFileErrMatch) {
+        if (lang === "en") {
+            return `${perFileErrMatch[1]}: ${translateText(perFileErrMatch[2], lang, nodeType)}`;
         }
         return text;
     }
@@ -3443,9 +3680,20 @@ function isLoraNodeElement(element) {
 function translateOwnedChildren(element, lang, nodeType) {
     if (!element || typeof element.closest !== 'function') return;
     if (!element.closest('.ma-modal, .ma-modal-backdrop, .mpl-embedded-container, [class*="mpl-"]')) return;
-    Array.from(element.children || []).forEach(child => {
-        if (child && child.nodeType === Node.ELEMENT_NODE) {
+    Array.from(element.childNodes || []).forEach(child => {
+        if (!child) return;
+        if (child.nodeType === Node.ELEMENT_NODE) {
             translateElementRecursive(child, lang, nodeType);
+        } else if (child.nodeType === Node.TEXT_NODE) {
+            const raw = child.textContent || "";
+            const trimmed = raw.trim();
+            if (!trimmed) return;
+            const translated = translateText(trimmed, lang, nodeType);
+            if (translated !== trimmed) {
+                const lead = raw.match(/^\s*/)[0];
+                const trail = raw.match(/\s*$/)[0];
+                child.textContent = lead + translated + trail;
+            }
         }
     });
 }

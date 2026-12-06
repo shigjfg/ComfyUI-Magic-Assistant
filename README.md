@@ -16,8 +16,38 @@
 
 ## 📝 Version Update Introduction / 版本更新介绍
 
-> Latest Update / 最新更新：**2026-11-24**
+> Latest Update / 最新更新：**2026-12-06**
 >
+> **V1.5.1 版本介绍 / Version Introduction** 2026-12-06
+>
+> 🙏 **特别鸣谢 / Special Thanks**: 本版本继续同步整合了 [shengdaklp99/ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader) 所制作的强力 LoRA 管理增强功能（拖图/工作流解析、提示词与采样参数抓取、基础模型家族匹配、缺失 LoRA 标红寻链、本地封面上传与检索性能提速等），感谢原作者的精彩贡献！
+> 🙏 **Special Thanks**: This release continues to integrate the enhanced LoRA management features created by [shengdaklp99/ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader) (drag-and-drop image/workflow parsing, prompt & sampling parameter extraction, base-model family matching, missing LoRA highlights & link finder, local cover upload, and lookup performance improvements). Many thanks to the author for these great contributions!
+>
+> 1. **🖼️ 重磅升级**: Magic Power LoRA Loader - 「导入 LORA 串」支持拖入出图与工作流解析、缺失寻链与本地封面上传
+>    * **拖图 / 工作流一键解析**: 「导入 LORA 串」弹窗新增文件拖拽区，支持直接拖入或批量选择 ComfyUI 出图（PNG / WebP / JPG，兼容 `zTXt` 压缩块、EXIF 与 Civitai-Saver 标签）及工作流 `.json`（兼容 WeiLin 堆），自动追溯采样器连线并过滤静音/旁路与未接线节点，提取真正生效的 LoRA；解析后还可点击「📝 提示词抓取」与「⚙ 采样参数抓取」查看并一键复制正负提示词与各段采样参数；多节点画布支持选择目标节点，弹窗可拖拽并记忆位置
+>    * **基础模型家族隔离 & 智能匹配升级**: 内置 10 大基础模型家族（`krea2` / `anima` / `flux` / `sdxl` / `sd15` / `moss` / `qwen` / `hidream` / `chroma` / `wan`）防跨家族误配，新增十六进制编码中文文件名解码与综合评分算法；近似匹配确认弹窗新增「保持原名（不匹配）」，加入前若仍有缺失项将弹出二次确认
+>    * **缺失 LoRA 标红 & 在线寻链**: 节点列表与群组标题栏新增醒目缺失标红与计数角标（`⚠缺失` / `⚠N`），右键菜单与导入弹窗均可一键检索 RED / Civitai 高置信候选（支持打开模型页、直下与复制链接），并提供 RED站 / C站 / 魔塔 / 抱脸 / CivArchive 一键系统浏览器直达搜索
+>    * **编辑弹窗本地封面上传**: 「编辑 LoRA」弹窗顶部新增封面预览框，支持点击或直接拖入 PNG / JPG / WEBP 图片上传并替换封面（自动同步 sidecar 与 LoRA-Manager 并即时刷新缩略图）
+>    * **Drag-and-Drop Image / Workflow Parsing**: The **Import LORA String** dialog now accepts dropped or multi-selected ComfyUI images (PNG / WebP / JPG, including `zTXt`, EXIF & Civitai-Saver metadata) and workflow `.json` files (including WeiLin stacks), tracing active sampler chains to ignore muted/bypassed/disconnected nodes; adds read-only **Prompt** and **Sampling Params** viewers with one-click copy, a target-node selector on multi-loader canvases, and a draggable position-remembered dialog
+>    * **Base-Model Family Isolation & Smarter Matching**: Prevents cross-family mismatches across 10 base-model families (`krea2`, `anima`, `flux`, `sdxl`, `sd15`, `moss`, `qwen`, `hidream`, `chroma`, `wan`), decodes UTF-8 hex-encoded CJK filenames, improves scoring, adds "Keep Original Name" in the match picker, and confirms before adding unresolved LoRAs
+>    * **Missing LoRA Highlights & Online Link Finder**: Highlights missing LoRAs in rows and folder badges (`⚠缺失` / `⚠N`) and adds an online link finder querying RED / Civitai candidates plus one-click system-browser search links for Civitai RED, Civitai, ModelScope, HuggingFace, and CivArchive
+>    * **Local Cover Upload**: The Edit LoRA modal now supports clicking or dropping a PNG / JPG / WEBP image to upload or replace the cover preview, syncing automatically to sidecars, LoRA-Manager, and cached thumbnails
+>
+> 2. **⚡ 性能与体验优化**: Magic Power LoRA Loader - Civitai 检索提速、目录热扫描与选卡滚动懒加载
+>    * **Civitai 检索更快更稳**: 接入全局 Keep-Alive 连接池、HTTP 429 限流退避重试与 30 分钟哈希内存缓存；当本地重打包或改过元数据导致哈希未收录时，自动回退按文件名智能搜索匹配 Civitai 模型页
+>    * **目录即时识别 & 界面丝滑优化**: 刷新与导入时自动清理 ComfyUI `loras` 目录缓存，新下载的 LoRA 无需重启即可识别；缩略图接口支持 `ETag` / `304` 协商缓存；「添加 LoRA」图库升级为首屏 36 张 + 滚动按需懒加载；多选右键菜单新增「单独爬取」；修复弹窗拖拽松手在内部时窗口粘连鼠标的问题，并优化窄宽度底栏显示
+>    * **Faster Civitai Lookup & Name Fallback**: Added a shared Keep-Alive connection pool, HTTP 429 `Retry-After` backoff, 30-minute hash memory cache, and automatic filename-search fallback when a LoRA hash is not indexed on Civitai
+>    * **Instant Rescan & Smooth Gallery UX**: Forces `loras` folder cache rescan (`rescan=1`) on refresh/import so newly downloaded models appear immediately; adds `ETag`/`304` thumbnail caching, on-demand scroll lazy loading in the Add LoRA gallery, "Fetch Single" in multi-select menus, narrow-footer responsive layout, and fixes modal drag sticking when releasing inside dialogs
+>
+> 3. **🌐 翻译重构与修复**: Magic Multi-Function Prompt Box - LLM 翻译缓存优先、大批量分批补翻与竞态修复
+>    * **译文持久化优先 & 取消误匹配**: 批量中文查询改为「用户 LLM 磁盘缓存精确匹配优先 → 本地词库精确匹配」，移除容易错配的前后缀模糊匹配，重开编辑器后已翻译的中文不再被词库误覆盖
+>    * **大批量稳定翻译与自动补翻**: 单次 LLM 翻译上限由 200 条提升至 **1,000 条**，自动按每批 25 条分批请求，解析失败自动二分重试，首轮遗漏条目自动发起小批补翻，并采用三层稳健对齐与线程安全原子落盘；「强制翻译」模式现真正无视缓存全部重译覆盖
+>    * **前端防覆盖与细节修复**: 修复打开编辑器时后台词库查询与点击翻译的并发竞态；会话内已由 LLM 译出的中文不会被晚到的词库结果覆盖；一键翻译现覆盖已隐藏芯片，单条重译会同步刷新所有重复 Tag 芯片，并提示未返回条数（同步补齐中英文案）
+>    * **Cache-First Exact Lookup**: Batch Chinese hint lookup now prioritizes the persisted LLM translation cache before exact local dictionary matches and removes noisy prefix/suffix fuzzy matching so previously translated tags stay intact after reopening the editor
+>    * **Reliable Large-Batch Translation**: Raised the per-request LLM tag translation limit from 200 to **1,000**, with 25-item chunking, automatic split-half retry on malformed JSON, an automatic retry pass for omitted items, 3-tier key alignment, thread-safe atomic cache writes, and true cache-bypassing overwrite in Force Translate mode
+>    * **Frontend Race Guards & Sync Fixes**: Waits for in-flight batch lookups before translating, pins session LLM translations against late batch overwrites, includes hidden chips when collecting tags, refreshes duplicate chips simultaneously, and reports any unreturned item count in both Chinese and English
+>
+
 > **V1.5.0 版本介绍 / Version Introduction** 2026-11-24
 >
 > 🙏 **特别鸣谢 / Special Thanks**: 感谢 [@anupam-orbisai](https://github.com/anupam-orbisai) 提交的 [PR #15](https://github.com/shigjfg/ComfyUI-Magic-Assistant/pull/15) 安全改进！
@@ -88,6 +118,9 @@
 ><img width="427" height="366" alt="屏幕截图 2026-11-24 070354" src="https://github.com/user-attachments/assets/137c7304-39c5-4e4f-9a8d-5fba4904fa3b" /><img width="1028" height="494" alt="屏幕截图 2026-11-24 070406" src="https://github.com/user-attachments/assets/285c9db3-e4fd-4d0a-a33d-dbfee7e3d4f0" /><img width="1018" height="499" alt="屏幕截图 2026-11-24 070421" src="https://github.com/user-attachments/assets/e6f88956-dfa2-43ba-9e59-061311bd3aa3" /><img width="1028" height="494" alt="屏幕截图 2026-11-24 070439" src="https://github.com/user-attachments/assets/8d48f4e1-e78d-45ae-b588-c294302337cc" /><img width="1021" height="496" alt="屏幕截图 2026-11-24 070445" src="https://github.com/user-attachments/assets/b520fb64-fe6e-443a-8cc7-93620ae331dd" /><img width="1028" height="499" alt="屏幕截图 2026-11-24 070511" src="https://github.com/user-attachments/assets/44fbe974-2572-4716-a5b7-9977eb365659" /><img width="1028" height="506" alt="屏幕截图 2026-11-24 070531" src="https://github.com/user-attachments/assets/338eb814-0b5a-4d32-a99f-537199de130b" />
 > 
 
+<details>
+<summary>Click to view more previous updates / 点击查看往期更多更新内容</summary>
+
 > **V1.4.8 版本介绍 / Version Introduction** 2026-11-17
 > 
 > 🙏 **特别鸣谢 / Special Thanks**: 本版本整合了来自 [shengdaklp99/ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader) 的多项强力 LoRA 管理增强功能，并结合本项目 UI 风格进行了深度优化与重构。
@@ -109,9 +142,6 @@
 >    * 修复语言切换器（`language_switcher.js`）在嵌套弹窗 DOM 挂载时遗漏子元素翻译的问题，并补齐所有新增弹窗与右键菜单的中英文对照
 >    * **UI Unification & i18n**: Unified all plugin modals under a modern dark design system (`magic_modal_theme.css` / `magic_ui_shared.js`), fixed nested modal translation in `language_switcher.js`, and completed bilingual coverage for all new UI elements
 >
-
-<details>
-<summary>Click to view more previous updates / 点击查看往期更多更新内容</summary>
 
 > **V1.4.7 版本介绍 / Version Introduction** 2026-11-08
 >
@@ -1075,7 +1105,7 @@ Click the **"📝 编辑提示词"** button at the bottom of the node to open th
 * **编辑界面显示**: 可勾选隐藏工具栏中的各项按钮，精简界面；可**关闭/开启补全弹窗**（关闭后编辑框输入时不弹出补全列表，词库搜索、标签编辑等独立功能不受影响）
 * **Danbooru 数据模式**: 可在「本地标签库」与「Danbooru 标签模式」之间切换；Danbooru 模式下编辑区内联补全直接使用本地预设，远端连接只影响「编辑标签」在线搜索，不会阻塞补全
 * **格式化详细设置**: 对应 💫 格式化按钮，调用 `/ma/format_prompt`。清理逗号、修复括号始终执行；高级选项：下划线、权重语法、括号转义等可独立开启
-* **翻译功能**: 与「管理 LLM」「多功能AI提示词替换」共用 `userdata/llm_settings.txt`；支持正常/强制翻译模式
+* **翻译功能（V1.5.1 升级）**: 与「管理 LLM」「多功能AI提示词替换」共用 `userdata/llm_settings.txt`；批量中文查询优先读取 LLM 磁盘缓存并采用精确词库匹配，单次支持最高 1,000 条分批翻译、解析失败二分重试与漏翻自动补翻；正常/强制翻译模式支持覆盖隐藏芯片与防竞态保护
 * **LLM 请求容错（V1.4.1）**: 「管理 LLM」对话框新增连接超时、读取超时、重试次数三项，与多功能AI提示词替换共用同一配置，可统一管理 LLM 容错参数
 * **模型列表获取**: 「管理 LLM」的模型搜索通过 ComfyUI 后端连接服务商，减少浏览器跨域问题，并兼容常见模型列表格式
 * **补全与历史**: 补全列表条数上限、运行历史保留条数、LLM 翻译缓存条数
@@ -1083,7 +1113,7 @@ Click the **"📝 编辑提示词"** button at the bottom of the node to open th
 * **Editor Display**: Toggle visibility of toolbar buttons; **enable/disable autocomplete popup** (closing it hides the dropdown while typing in the editor; tag search and Edit Tags autocomplete are unaffected)
 * **Danbooru Data Mode**: Switch between "Local Tag Library" and "Danbooru Tag Mode"; in Danbooru mode, inline autocomplete uses local presets directly, while remote connectivity only affects online search in **Edit Tags** and does not block autocomplete
 * **Format Options**: Clean commas, fix brackets (always); advanced: underscores, weight syntax, bracket escaping
-* **Translation**: Shares `userdata/llm_settings.txt` with Manage LLM and AI Prompt Replace; normal/force translate modes
+* **Translation (Upgraded in V1.5.1)**: Shares `userdata/llm_settings.txt` with Manage LLM and AI Prompt Replace; batch lookup prioritizes the persisted LLM cache before exact dictionary matches, supports up to 1,000 tags per request with chunking, split-half fallback, automatic retry for omitted items, hidden-chip coverage, and race-condition guards in normal/force modes
 * **LLM Request Resilience (V1.4.1)**: The "Manage LLM" dialog adds Connect Timeout, Read Timeout, and Max Retries, sharing the same config as AI Prompt Replace for centralized resilience control
 * **Model Discovery**: The "Manage LLM" model search uses the ComfyUI backend to reduce browser CORS issues and supports common model-list formats
 * **Completion & History**: Autocomplete limit, history max entries, LLM cache size
@@ -1138,7 +1168,7 @@ Click the **"📝 编辑提示词"** button at the bottom of the node to open th
 * **LoRA-Manager 互通与缓存加速（V1.4.8 新增，整合自 [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader)）**: 兼容读写 `ComfyUI-LoRA-Manager` 的 `<模型名>.metadata.json` sidecar 与 SQLite 缓存，互通标题（支持展示与检索）、备注持久化、触发词、作者推荐权重及预览图，并支持 WebP 磁盘缩略图缓存。
 * **作者推荐权重与独立 CLIP 权重（V1.4.9 新增）**: 自动从 Civitai 描述中解析并持久化作者推荐权重，行内有推荐值时显示紧凑「荐」标签（单击一键套用）；标准加载路径支持独立 CLIP 权重（默认跟随模型权重，右键切换跟随/自定义，可在「⚙️设置 → 布局样式 → 列表显示」中开关显示）。
 * **多触发词逐项屏蔽 & 文件夹眼睛忽略（V1.4.9 升级）**: 顶部状态条提供全局「触发词」总开关，每条 LoRA 的 `🏷️` 按钮支持左键编辑、右键开关或弹出多触发词逐项勾选屏蔽菜单；文件夹标题栏配备独立眼睛/划掉眼睛忽略按钮（支持自定义忽略/未忽略全局配色），左键标题折叠/展开，拖拽 LoRA 到文件夹上下边缘可精准插空，文件夹右键支持「保存为预设组」。
-* **LORA 串导入、替换重同步 & 悬浮交互体验（V1.4.9 新增）**: 「➕ 添加 Lora」弹窗顶部支持「📋 导入 LORA 串」（忽略 `krea2`/`k2`/`anima` 等前缀、容忍拼写/OCR 差异并弹出近似匹配选择器）与路径栏右侧「加入位置」目标群组选择；行右键「替换 LoRA」保留权重与启用态并自动重同步触发词/备注/推荐权重；「📂 预设与收藏」与「⚙️ 设置」升级为无全屏遮罩、可拖拽缩放并记忆位置尺寸的悬浮窗口，弹窗右上角内置 JSON「导出备份 / 导入备份」，「📥 一键下载信息」新增「⚡ 一键补全当前工作流」，且全面采用页面内弹窗兼容 ComfyUI 桌面端。
+* **LORA 串导入、替换重同步 & 悬浮交互体验（V1.4.9 新增 / V1.5.1 升级，整合自 [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader)）**: 「➕ 添加 Lora」弹窗顶部支持「📋 导入 LORA 串」，可直接粘贴 `<lora:名称:权重:CLIP权重>` 或**拖入 ComfyUI 出图（PNG / WebP / JPG）与工作流 `.json`（兼容 WeiLin 堆，自动过滤静音/旁路与未接线节点）**，并支持只读查看与复制原图提示词及采样参数；内置 10 大基础模型家族防跨家族误配、十六进制中文文件名解码与近似匹配选择器；行右键与导入弹窗均可对缺失 LoRA 标红并一键检索 RED / Civitai 候选与多站直达链接；「编辑 LoRA」弹窗支持本地点击/拖入上传替换封面；「📂 预设与收藏」与「⚙️ 设置」为无全屏遮罩可拖拽悬浮窗口，支持 JSON 备份导出/导入、「⚡ 一键补全当前工作流」、目录即时重扫、图库滚动懒加载及 Civitai 连接池/按名回退。
 
 * **Visual Management**: Beautiful gallery interface to browse and manage all your LoRAs. No more scrolling through long dropdown lists!
 * **Folder Organization**: Organize LoRAs into custom folders for better categorization and management.
@@ -1166,7 +1196,7 @@ Click the **"📝 编辑提示词"** button at the bottom of the node to open th
 * **LoRA-Manager Interop & WebP Thumbnails (New in V1.4.8, integrated from [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader))**: Reads and writes `ComfyUI-LoRA-Manager` `<stem>.metadata.json` sidecars and SQLite cache to sync titles (displayed & searchable), persistent notes, trigger words, author recommended weights, and preview images with disk-cached WebP thumbnails.
 * **Author Recommended Weights & Independent CLIP Weights (New in V1.4.9)**: Automatically parses and persists recommended weights from Civitai metadata with a compact one-click apply badge when available; supports independent follow/custom CLIP weights on the standard loading path (both columns configurable under Settings → Layout Style → List Display).
 * **Per-Word Trigger Blocking & Folder Eye Ignore (Upgraded in V1.4.9)**: Master Triggers toggle plus per-row `🏷️` trigger switch (left-click to edit, right-click to toggle or open a per-word checklist for multi-word triggers); dedicated eye/crossed-eye folder ignore button with separate global ignored/normal colors, left-click folder title to collapse/expand, edge-insert drag & drop, and "Save as Preset Group" in the folder context menu.
-* **LORA String Import, Replace Resync & Floating Windows (New in V1.4.9)**: Add LoRA dialog includes `📋 Import LORA String` (strips common prefixes, tolerates typos/OCR confusables with a candidate picker) and a path-bar target-group selector; right-click "Replace LoRA" keeps weights/enabled state while resyncing trigger words, notes, and recommended weight; `📂Preset` and `⚙️Settings` are now modeless floating windows (draggable, resizable, position-remembered, no blocking backdrop) with Export/Import JSON backup in the `📂Preset` header, workflow-wide refresh in Download Info, and full ComfyUI Desktop compatibility via in-page dialogs.
+* **LORA String / Media Import, Missing Link Finder & Cover Upload (New in V1.4.9 / Upgraded in V1.5.1, integrated from [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader))**: Add LoRA dialog includes `📋 Import LORA String`, supporting both `<lora:name:weight:clip>` text and **drag-and-drop ComfyUI images (PNG / WebP / JPG) & workflow `.json` files (including WeiLin stacks, filtering muted/bypassed/disconnected nodes)** with built-in Prompt & Sampling Params viewers; enforces 10 base-model families to avoid cross-family mismatches, decodes hex-encoded CJK filenames, highlights missing LoRAs with an online RED / Civitai link finder and multi-site search shortcuts, and lets you upload/replace covers directly in the Edit LoRA modal; paired with `rescan=1` instant directory refresh, scroll lazy-loaded gallery, Keep-Alive Civitai lookup with name fallback, modeless floating `📂Preset` / `⚙️Settings` windows, JSON backup, and full ComfyUI Desktop compatibility.
 
 </details>
 
