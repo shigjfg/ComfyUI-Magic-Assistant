@@ -37,20 +37,22 @@ class MagicPromptReplace:
 
         return {
             "required": {
-                "original_prompt": ("STRING", {"multiline": True, "dynamicPrompts": False, "placeholder": "原始提示词 (Original)"}),
-                "replace_tag": ("STRING", {"multiline": True, "dynamicPrompts": False, "placeholder": "新内容 (New Content)"}),
-                "llm_profile": (llm_list,),
-                "rule_name": (rules_list,),
+                "original_prompt": ("STRING", {"multiline": True, "dynamicPrompts": False, "socketless": True, "placeholder": "原始提示词 (Original)"}),
+                "replace_tag": ("STRING", {"multiline": True, "dynamicPrompts": False, "socketless": True, "placeholder": "新内容 (New Content)"}),
+                "llm_profile": (llm_list, {"socketless": True}),
+                "rule_name": (rules_list, {"socketless": True}),
                 # Append new controls after the original four inputs so old
                 # workflows keep their widgets_values positional alignment.
-                "rewrite_backend": (["llm", "local"], {"default": "llm", "tooltip": "llm 使用远程 OpenAI 兼容服务；local 使用配置中心的 ComfyUI 文本编码器或 llama.cpp。"}),
-                "local_profile": (local_model_list,),
+                "rewrite_backend": (["llm", "local"], {"default": "llm", "socketless": True, "tooltip": "llm 使用远程 OpenAI 兼容服务；local 使用配置中心的 ComfyUI 文本编码器或 llama.cpp。"}),
+                "local_profile": (local_model_list, {"socketless": True}),
             },
             "optional": {
-                # 外接 STRING：有连线时使用连线内容；未连线时为 None，回退到上面的 original_prompt 编辑框
+                # 外接 STRING：放在首位且上方 widget 均为 socketless，确保 ComfyUI 1.61+ Bypass 正确透传
                 "original_prompt_in": ("STRING", {"forceInput": True}),
                 # 可选图像：仅在接入时以 OpenAI 兼容的视觉消息发送给模型。
                 "image": ("IMAGE", {"tooltip": "Optional reference image. Connected images are sent to vision-capable OpenAI-compatible models."}),
+                # 外接替换词 STRING：放在末尾避免影响既有工作流的槽位索引
+                "replace_tag_in": ("STRING", {"forceInput": True}),
             },
             "hidden": {
                 "prompt_config_json": ("STRING", {"default": ""}),
@@ -64,7 +66,7 @@ class MagicPromptReplace:
     CATEGORY = "✨ Magic Assistant"
 
     @classmethod
-    def VALIDATE_INPUTS(s, rule_name, llm_profile, **kwargs):
+    def VALIDATE_INPUTS(s, rule_name=None, llm_profile=None, local_profile=None, **kwargs):
         return True
 
     def log(self, msg, type="info", request_id=None):
@@ -318,12 +320,14 @@ class MagicPromptReplace:
         local_profile=None,
         original_prompt_in=None,
         image=None,
+        replace_tag_in=None,
         prompt_config_json=None,
         unique_id=None,
     ):
         start_time = time.monotonic()
         request_id = self._request_id(prompt_config_json)
         original_prompt = self._effective_original_prompt(original_prompt, original_prompt_in)
+        replace_tag = self._effective_original_prompt(replace_tag, replace_tag_in)
 
         llm_data = MagicUtils.get_llm_config()
         rules_data = MagicUtils.get_rules_config()

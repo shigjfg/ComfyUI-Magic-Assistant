@@ -174,6 +174,7 @@ class MagicKleinLoader:
                     dtype_options,
                     {
                         "default": "bfloat16",
+                        "socketless": True,
                         "tooltip": "bfloat16 for Ada/Hopper+; use float16 for 20-series GPUs",
                     },
                 ),

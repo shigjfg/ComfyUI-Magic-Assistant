@@ -17,21 +17,21 @@ class MagicResolutionResize:
         
         return {
             "required": {
-                "mode": (["✨ 长边预设 (Long Edge)", "🔢 按比例 (Ratio)", "📐 指定尺寸 (Dimensions)"],),
+                "mode": (["✨ 长边预设 (Long Edge)", "🔢 按比例 (Ratio)", "📐 指定尺寸 (Dimensions)"], {"socketless": True}),
                 
                 # 模式1参数
-                "resolution": (presets, {"default": 1024}), 
+                "resolution": (presets, {"default": 1024, "socketless": True}), 
                 
                 # 模式2参数
                 "scale_ratio": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 8.0, "step": 0.05}),
                 
                 # 模式3参数：新增 dimension_preset 放在宽/高前面
                 # 注意：这个下拉菜单只是给前端JS用的“快捷方式”，后端不直接读取它
-                "dim_preset": (dims, ), 
+                "dim_preset": (dims, {"socketless": True}), 
                 "width_px": ("INT", {"default": 512, "min": 64, "max": 8192}),
                 "height_px": ("INT", {"default": 512, "min": 64, "max": 8192}),
 
-                "method": (["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "bislerp"], {"default": "bicubic"}), 
+                "method": (["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "bislerp"], {"default": "bicubic", "socketless": True}), 
             },
             "optional": {
                 "image": ("IMAGE",),

@@ -116,8 +116,8 @@ app.registerExtension({
             if (!this.properties["auto_refresh"]) return;
 
             const updateGroupsHash = () => {
-                if (!app.graph || !app.graph._groups) return "";
-                const groups = app.graph._groups || [];
+                const groups = app.graph?.groups ?? app.graph?._groups;
+                if (!groups) return "";
                 const hashData = groups.map(g => {
                     const nodes = this.getGroupNodes(g, app);
                     const nodeStates = nodes.map(n => ({
@@ -208,7 +208,7 @@ app.registerExtension({
                 this.widgets = this.widgets.filter(w => w.type !== "MAGIC_TOGGLE");
             }
 
-            const allGroups = app.graph._groups || [];
+            const allGroups = app.graph?.groups ?? app.graph?._groups ?? [];
 
             // 清理孤立固定状态
             const existingGroupTitles = new Set(allGroups.map(g => g.title).filter(t => t));
@@ -676,7 +676,8 @@ app.registerExtension({
             if (!group.pos || !group.size) return nodes;
             const gx = group.pos[0], gy = group.pos[1], gw = group.size[0], gh = group.size[1];
 
-            app.graph._nodes.forEach(n => {
+            const allNodes = app.graph?.nodes ?? app.graph?._nodes ?? [];
+            allNodes.forEach(n => {
                 if (!n.pos) return;
                 const p = 10;
                 if (n.pos[0] >= gx - p && n.pos[0] < gx + gw + p &&

@@ -67,11 +67,13 @@ class MagicSDNQLoader:
             "required": {
                 "model_selection": (model_options, {
                     "default": model_options[1] if len(model_options) > 1 else model_options[0],
+                    "socketless": True,
                 }),
                 "custom_repo_or_path": ("STRING", {"default": "", "multiline": False}),
-                "dtype": (["bfloat16", "float16", "float32"], {"default": "bfloat16"}),
+                "dtype": (["bfloat16", "float16", "float32"], {"default": "bfloat16", "socketless": True}),
                 "memory_mode": (["gpu", "balanced", "lowvram"], {
                     "default": "balanced",
+                    "socketless": True,
                     "tooltip": "gpu=全显存(24GB+), balanced=CPU卸载(12-16GB), lowvram=顺序卸载(8GB)"
                 }),
                 "auto_download": ("BOOLEAN", {"default": True, "tooltip": "模型未缓存时自动从 HuggingFace 下载"}),

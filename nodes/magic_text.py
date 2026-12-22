@@ -45,8 +45,8 @@ class MagicPromptBox:
     def INPUT_TYPES(s):
         return {
             "required": {
-                # 主文本框 (支持多行、动态提示词)
-                "text": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False}),
+                # 主文本框 (支持多行、动态提示词；socketless 避免在 ComfyUI 1.61+ Bypass 时截断 prepend_text)
+                "text": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False, "socketless": True}),
             },
             "optional": {
                 # 您的核心需求：前置文本接口

@@ -746,6 +746,79 @@ const loraLoaderTranslations = {
     "Civitai 未找到匹配的模型（可能非公开或哈希未收录）": {
         zh: "Civitai 未找到匹配的模型（可能非公开或哈希未收录）",
         en: "No matching model found on Civitai (may be private or hash not indexed)"
+    },
+    // V1.5.2 整合：路径重匹配、推荐权重范围/编辑、信息管理四按钮与权重待补、安全守卫文案
+    "🧲 选择重名 LoRA 路径": { zh: "🧲 选择重名 LoRA 路径", en: "🧲 Resolve Duplicate LoRA Paths" },
+    "以下缺失 LoRA 在本地存在多个同名文件，请指定要绑定的路径（或选择跳过）：": {
+        zh: "以下缺失 LoRA 在本地存在多个同名文件，请指定要绑定的路径（或选择跳过）：",
+        en: "Multiple local files share the same filename for the missing LoRAs below. Choose a target path (or skip):"
+    },
+    "（跳过，保持原路径）": { zh: "（跳过，保持原路径）", en: "(Skip, keep original path)" },
+    "应用重匹配": { zh: "应用重匹配", en: "Apply Rematch" },
+    "正在扫描本地 LoRA…": { zh: "正在扫描本地 LoRA…", en: "Scanning local LoRAs…" },
+    "未获取到本地 LoRA 列表，请检查目录。": { zh: "未获取到本地 LoRA 列表，请检查目录。", en: "Failed to read local LoRA list; please check the directory." },
+    "已取消本轮匹配": { zh: "已取消本轮匹配", en: "Match pass cancelled" },
+    "所有 LoRA 路径均有效，无需重匹配": { zh: "所有 LoRA 路径均有效，无需重匹配", en: "All LoRA paths are valid; no rematch needed" },
+    "重新匹配未完成，请检查 LoRA 列表与控制台。": { zh: "重新匹配未完成，请检查 LoRA 列表与控制台。", en: "Rematch did not finish; please check the LoRA list and console." },
+    "重新扫描本地 LoRA，修复移动后的路径；重名时手动选择": {
+        zh: "重新扫描本地 LoRA，修复移动后的路径；重名时手动选择",
+        en: "Rescan local LoRAs to repair moved paths; choose manually when names collide"
+    },
+    "（未命名 LoRA）": { zh: "（未命名 LoRA）", en: "(Unnamed LoRA)" },
+    "此行渲染出错，请查看控制台日志；其它行不受影响": {
+        zh: "此行渲染出错，请查看控制台日志；其它行不受影响",
+        en: "Failed to render this row (see console); other rows are unaffected"
+    },
+    "推荐权重:": { zh: "推荐权重:", en: "Rec. Weight:" },
+    "0.70 或 0.5~1.5 / -4~4": { zh: "0.70 或 0.5~1.5 / -4~4", en: "0.70 or 0.5~1.5 / -4~4" },
+    "未找到作者推荐权重，可手动填写单值（如 0.70）或范围（如 0.5~1.5、-4~4）": {
+        zh: "未找到作者推荐权重，可手动填写单值（如 0.70）或范围（如 0.5~1.5、-4~4）",
+        en: "No author recommended weight found; enter a single value (e.g. 0.70) or range (e.g. 0.5~1.5, -4~4)"
+    },
+    "推荐权重格式不对：单值写 0.70；范围写 0.5~1.5 或 -4~4": {
+        zh: "推荐权重格式不对：单值写 0.70；范围写 0.5~1.5 或 -4~4",
+        en: "Invalid recommended weight format: use 0.70 for a single value, or 0.5~1.5 / -4~4 for a range"
+    },
+    "格式不对：单值写 0.70；范围写 0.5~1.5 或 -4~4": {
+        zh: "格式不对：单值写 0.70；范围写 0.5~1.5 或 -4~4",
+        en: "Invalid format: use 0.70 for a single value, or 0.5~1.5 / -4~4 for a range"
+    },
+    "手动": { zh: "手动", en: "Manual" },
+    "作者推荐": { zh: "作者推荐", en: "Author" },
+    "全选": { zh: "全选", en: "Select All" },
+    "反选": { zh: "反选", en: "Invert" },
+    "只选待补": { zh: "只选待补", en: "Pending Only" },
+    "清空": { zh: "清空", en: "Clear" },
+    "勾选当前范围与筛选结果里的全部 LoRA（含「权重待补」项，开始后会重新爬取推荐权重）": {
+        zh: "勾选当前范围与筛选结果里的全部 LoRA（含「权重待补」项，开始后会重新爬取推荐权重）",
+        en: "Select all visible LoRAs in scope (including weight-pending items that will be re-fetched)"
+    },
+    "当前可见项取反：已勾选的取消，未勾选的勾上": {
+        zh: "当前可见项取反：已勾选的取消，未勾选的勾上",
+        en: "Invert selection for all currently visible items"
+    },
+    "只勾选真正缺信息的；已有完整信息、仅推荐权重待补的不勾（避免重复下载）": {
+        zh: "只勾选真正缺信息的；已有完整信息、仅推荐权重待补的不勾（避免重复下载）",
+        en: "Select only items missing info; skip complete items that only need recommended weights"
+    },
+    "权重待补": { zh: "权重待补", en: "Weight Pending" },
+    "信息已在，但作者推荐强度尚未按新版口径核对：勾上它再点「开始下载」会重新爬一次（只为补推荐权重）。不想重爬就别勾，或用「更新已有信息」模式自行控制。": {
+        zh: "信息已在，但作者推荐强度尚未按新版口径核对：勾上它再点「开始下载」会重新爬一次（只为补推荐权重）。不想重爬就别勾，或用「更新已有信息」模式自行控制。",
+        en: "Info already exists, but recommended weight has not been verified under v2 rules: checking it will re-fetch recommended weight only."
+    },
+    "已拒绝跨站请求": { zh: "已拒绝跨站请求", en: "Cross-site request rejected" },
+    "不支持的请求类型": { zh: "不支持的请求类型", en: "Unsupported request Content-Type" },
+    "预设名称必须是纯文件名且不能以下划线开头": {
+        zh: "预设名称必须是纯文件名且不能以下划线开头",
+        en: "Preset name must be a plain filename and cannot start with an underscore"
+    },
+    "仅允许对 LoRA 权重文件保存关联信息": {
+        zh: "仅允许对 LoRA 权重文件保存关联信息",
+        en: "Only LoRA weight files are allowed for saving associated metadata"
+    },
+    "仅允许从 Civitai 官方域名通过 HTTPS 下载预览图": {
+        zh: "仅允许从 Civitai 官方域名通过 HTTPS 下载预览图",
+        en: "Preview downloads are restricted to official Civitai HTTPS domains"
     }
 };
 
@@ -2566,6 +2639,94 @@ function translateText(text, lang, nodeType = null) {
     if (perFileErrMatch) {
         if (lang === "en") {
             return `${perFileErrMatch[1]}: ${translateText(perFileErrMatch[2], lang, nodeType)}`;
+        }
+        return text;
+    }
+
+    // V1.5.2：路径重匹配、信息管理四按钮、推荐权重范围药丸与弹窗动态文案
+    const relinkOrigPathMatch = text.match(/^原路径：(.+)$/);
+    if (relinkOrigPathMatch) {
+        return lang === "en" ? `Original path: ${relinkOrigPathMatch[1]}` : text;
+    }
+    const relinkDoneMissingMatch = text.match(/^已重新匹配\s*(\d+)\s*行，仍有\s*(\d+)\s*个未找到。保存工作流后生效。$/);
+    if (relinkDoneMissingMatch) {
+        return lang === "en"
+            ? `Rematched ${relinkDoneMissingMatch[1]} row(s), ${relinkDoneMissingMatch[2]} still missing. Save workflow to persist.`
+            : text;
+    }
+    const relinkDoneAllMatch = text.match(/^已重新匹配\s*(\d+)\s*行，所有路径均已定位。保存工作流后生效。$/);
+    if (relinkDoneAllMatch) {
+        return lang === "en"
+            ? `Rematched ${relinkDoneAllMatch[1]} row(s); all paths located. Save workflow to persist.`
+            : text;
+    }
+    const relinkStillMissingMatch = text.match(/^仍有\s*(\d+)\s*个缺失 LoRA，本机未找到同名文件$/);
+    if (relinkStillMissingMatch) {
+        return lang === "en"
+            ? `${relinkStillMissingMatch[1]} missing LoRA(s) have no matching filename locally`
+            : text;
+    }
+    const relinkBtnTitleMatch = text.match(/^还有\s*(\d+)\s*行指向本机不存在的 LoRA。点这里重新扫描并修复移动后的路径$/);
+    if (relinkBtnTitleMatch) {
+        return lang === "en"
+            ? `${relinkBtnTitleMatch[1]} row(s) point to LoRAs missing locally. Click to rescan and repair moved paths.`
+            : text;
+    }
+    const rowRenderErrMatch = text.match(/^(.+?)\s*·\s*渲染异常$/);
+    if (rowRenderErrMatch) {
+        return lang === "en" ? `${rowRenderErrMatch[1]} · Render error` : text;
+    }
+    const metaSelectAllMatch = text.match(/^已全选\s*(\d+)\s*个(?:；其中\s*(\d+)\s*个仅权重待补，开始后会重爬推荐权重)?$/);
+    if (metaSelectAllMatch) {
+        if (lang === "en") {
+            let s = `Selected all ${metaSelectAllMatch[1]}`;
+            if (metaSelectAllMatch[2]) s += `; ${metaSelectAllMatch[2]} weight-pending only (will re-fetch weight)`;
+            return s;
+        }
+        return text;
+    }
+    const metaInvertMatch = text.match(/^已反选\s*(\d+)\s*个$/);
+    if (metaInvertMatch) {
+        return lang === "en" ? `Inverted selection (${metaInvertMatch[1]} items)` : text;
+    }
+    const metaNeedOnlyMatch = text.match(/^已选中\s*(\d+)\s*个待补项（已跳过仅权重待补）$/);
+    if (metaNeedOnlyMatch) {
+        return lang === "en" ? `Selected ${metaNeedOnlyMatch[1]} pending item(s) (skipped weight-pending only)` : text;
+    }
+    const recPillMatch = text.match(/^荐\s+(.+)$/);
+    if (recPillMatch) {
+        return lang === "en" ? `Rec ${recPillMatch[1]}` : text;
+    }
+    const recSavedLineMatch = text.match(/^作者推荐权重\s+([^（，]+)(?:（([^）]+)）)?，已保存到信息管理$/);
+    if (recSavedLineMatch) {
+        if (lang === "en") {
+            const src = recSavedLineMatch[2] ? ` (${translateText(recSavedLineMatch[2], lang, nodeType)})` : "";
+            return `Recommended weight ${recSavedLineMatch[1]}${src}, saved to metadata`;
+        }
+        return text;
+    }
+    const recSidecarWarnMatch = text.match(/^推荐权重已在界面生效，但未写入 sidecar：([\s\S]+)$/);
+    if (recSidecarWarnMatch) {
+        if (lang === "en") {
+            const detail = recSidecarWarnMatch[1].replace("（更新后端后需重启 ComfyUI 再保存一次）", "(Restart ComfyUI after backend updates and save again)");
+            return `Recommended weight applied in UI, but not written to sidecar: ${detail}`;
+        }
+        return text;
+    }
+    const recTooltipMatch = text.match(/^作者推荐权重(范围)?\s+([^\n（]+)（([^）]+)）([\s\S]*)$/);
+    if (recTooltipMatch) {
+        if (lang === "en") {
+            const isRange = !!recTooltipMatch[1];
+            const val = recTooltipMatch[2];
+            const src = translateText(recTooltipMatch[3], lang, nodeType);
+            let rest = recTooltipMatch[4] || "";
+            rest = rest
+                .replace("，可手动修改；留空则下次爬取重新解析", "; editable (leave empty to re-parse on next fetch)")
+                .replace(/⚠ 推荐值超出当前滑条上下限 \[([^\]]+)\]，可在 设置 → 布局样式 中调整滑条范围/g, "⚠ Exceeds current slider range [$1]; adjust in Settings → Layout Style")
+                .replace("单击套用到模型权重", "Click to apply to model weight")
+                .replace("（当前已是推荐值）", "(Already at recommended value)")
+                .replace("（范围滑块：请按描述在区间内手动调整）", "(Range slider: adjust manually within the recommended range)");
+            return `${isRange ? "Recommended weight range" : "Recommended weight"} ${val} (${src})${rest}`;
         }
         return text;
     }

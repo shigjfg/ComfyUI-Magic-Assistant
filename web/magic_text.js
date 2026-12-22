@@ -113,7 +113,7 @@ function hookMagicPromptHistoryAfterRun() {
 
 async function magicCollectAndPostPromptHistory() {
     try {
-        const nodes = app.graph && app.graph._nodes ? app.graph._nodes : [];
+        const nodes = app.graph?.nodes ?? app.graph?._nodes ?? [];
         const texts = [];
         const seen = new Set();
         for (const n of nodes) {

@@ -14,7 +14,7 @@ class MagicResolution:
         
         return {
             "required": {
-                "dim_preset": (dims, ),
+                "dim_preset": (dims, {"socketless": True}),
                 "width_px": ("INT", {"default": 512, "min": 64, "max": 8192}),
                 "height_px": ("INT", {"default": 512, "min": 64, "max": 8192}),
                 "batch_size": ("INT", {"default": 1, "min": 1, "max": 64}),

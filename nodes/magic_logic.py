@@ -15,7 +15,7 @@ class MagicLogicCompute:
         
         return {
             "required": {
-                "operation": (keys, ),
+                "operation": (keys, {"socketless": True}),
             },
             "optional": {
                 "image": ("IMAGE",),

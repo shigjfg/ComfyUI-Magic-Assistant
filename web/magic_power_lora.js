@@ -130,6 +130,24 @@ function mplLoraWeight(l) {
     const n = parseFloat(l?.weight);
     return Number.isFinite(n) ? n : 1.0;
 }
+// 滑条几何：0 点恒定为「权重 0 在 [min,max] 中的真实位置」，不随上下限均值漂移
+function mplSliderFillGeo(weight, minV, maxV) {
+    let lo = Number(minV), hi = Number(maxV);
+    if (!Number.isFinite(lo)) lo = -2;
+    if (!Number.isFinite(hi)) hi = 2;
+    if (hi <= lo) hi = lo + 1;
+    const w = Number.isFinite(Number(weight)) ? Number(weight) : 0;
+    const toPct = (v) => Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100));
+    const zeroPct = toPct(0);
+    const pct = toPct(w);
+    return {
+        zeroPct,
+        pct,
+        leftPct: Math.min(zeroPct, pct),
+        widthPct: Math.abs(pct - zeroPct),
+        positive: pct >= zeroPct,
+    };
+}
 function mplClipFollowsWeight(l) {
     if (!l || typeof l !== "object") return true;
     if (l.clipFollow === false) return false;
@@ -671,7 +689,7 @@ function mplLoraEntryFromObject(obj) {
     }
     if (!mplIsRealLoraName(name)) return null;
     const w = mplNumOrNull(obj.strength_model ?? obj.model_strength ?? obj.weight ?? obj.strength ?? obj.lora_wt);
-    const c = mplNumOrNull(obj.strength_clip ?? obj.clip_strength ?? obj.text_encoder_weight ?? obj.clipWeight ?? obj.strengthTwo);
+    const c = mplNumOrNull(obj.strength_clip ?? obj.strengthClip ?? obj.text_encoder_weight ?? obj.textEncoderWeight ?? obj.clipStrength ?? obj.clip_strength ?? obj.clipWeight ?? obj.clip_weight ?? obj.strengthTwo);
     return { name, weight: w, clipWeight: c, alt: alts };
 }
 function mplLoraTagsInText(text) {
@@ -728,10 +746,33 @@ function mplFixJsonEscapes(s) {
     }
     return out;
 }
+// 裸字面量修复：仅替换字符串字面量外的裸 NaN / Infinity / -Infinity / undefined，兼容 Python allow_nan=True 写出的脏元数据
+function mplFixJsonLiterals(s) {
+    if (typeof s !== "string" || !s) return s;
+    const isWordChar = (ch) => !!ch && /[0-9A-Za-z_$]/.test(ch);
+    let out = "";
+    let inStr = false;
+    for (let i = 0; i < s.length; i++) {
+        const c = s[i];
+        if (inStr) {
+            out += c;
+            if (c === "\\") { out += s[i + 1] || ""; i++; continue; }
+            if (c === '"') inStr = false;
+            continue;
+        }
+        if (c === '"') { inStr = true; out += c; continue; }
+        if (isWordChar(s[i - 1])) { out += c; continue; }
+        const m = /^(-?Infinity|NaN|undefined)\b/.exec(s.slice(i));
+        if (m) { out += "null"; i += m[1].length - 1; continue; }
+        out += c;
+    }
+    return out;
+}
 function mplParseLoose(s) {
     if (typeof s !== "string" || !s.trim()) return null;
     try { return JSON.parse(s); } catch (_) {}
     try { return JSON.parse(mplFixJsonEscapes(s)); } catch (_) {}
+    try { return JSON.parse(mplFixJsonLiterals(mplFixJsonEscapes(s))); } catch (_) {}
     return null;
 }
 function mplLoraStackEntries(value, sink) {
@@ -1006,8 +1047,10 @@ function mplFormatLoraString(entries) {
 // ---------- 提示词 & 采样参数抓取（从图片/工作流元数据提取，只读预览与复制） ----------
 function mplMetaParseJson(text) {
     if (!text) return null;
-    try { return JSON.parse(text); } catch (_) {
-        try { return JSON.parse(String(text).replace(/\bNaN\b/g, "null")); } catch (_2) { return null; }
+    const t = String(text);
+    const safe = t.replace(/(:\s*)(-?\d{16,})(\s*[},\]])/g, '$1"$2"$3');
+    try { return JSON.parse(safe); } catch (_) {
+        try { return JSON.parse(mplFixJsonLiterals(safe)); } catch (_2) { return null; }
     }
 }
 function _mplIsSamplerClass(ct) {
@@ -1994,6 +2037,7 @@ async function mplLoadExtraInfo(force) {
             MPL_LM.paths = (pRes && pRes.paths) || {};
             MPL_LM.loaded = true;
             mplDecorateAllNames();
+            try { mplSyncRecommendedWeightAllNodes(); } catch (e) { console.warn("[MagicPowerLora] 同步推荐权重失败:", e); }
         } catch (e) { console.warn("[MagicPowerLora] 读取 LoRA 标题/备注失败:", e); }
         finally { MPL_LM.loading = null; }
         return MPL_LM;
@@ -2071,6 +2115,12 @@ function mplDecorateNewLora(l) {
     } else if (String(l.tags || "").trim()) l.triggerWords = l.tags;
     else if (String(l.triggerWords || "").trim()) l.tags = l.triggerWords;
     const rec = Number(info?.recommended_weight);
+    const recText = (typeof info?.recommended_weight_text === "string" && info.recommended_weight_text.trim())
+        ? info.recommended_weight_text.trim() : "";
+    if (recText) l.recommendedWeightText = recText;
+    else if (info && info.recommended_weight_checked === true && l.recommendedWeightText) {
+        delete l.recommendedWeightText;
+    }
     if ((l.recommendedWeight === undefined || l.recommendedWeight === null) &&
         Number.isFinite(rec) && rec > 0 && rec <= 1) {
         l.recommendedWeight = rec;
@@ -2189,7 +2239,7 @@ function mplRefreshOfficialMissingModels() {
 }
 
 function mplRefreshMissingLoraStates() {
-    const nodes = app?.graph?._nodes || [];
+    const nodes = app?.graph?.nodes ?? app?.graph?._nodes ?? [];
     nodes.forEach(node => {
         if (node?.type === NODE_NAME || node?.constructor?.type === NODE_NAME) {
             mplUpdateMissingLoraState(node);
@@ -2477,9 +2527,12 @@ function mplSetTriggerWords(item, words) {
 function mplApplyMetadataData(node, name, data) {
     const key = mplMetadataNameKey(name);
     let changed = false;
+    const incomingWords = String(data?.triggerWords || "").trim();
     const recWeight = (typeof data?.recommendedWeight === "number" && data.recommendedWeight > 0 && data.recommendedWeight <= 1)
         ? data.recommendedWeight : null;
     const recSource = typeof data?.recommendedWeightSource === "string" ? data.recommendedWeightSource : "";
+    const recText = (typeof data?.recommendedWeightText === "string" && data.recommendedWeightText.trim())
+        ? data.recommendedWeightText.trim() : "";
     const items = [
         ...(node?.loraData?.loras || []),
         ...(node?.loraData?.folders || []).flatMap(folder => folder?.loras || []),
@@ -2489,9 +2542,8 @@ function mplApplyMetadataData(node, name, data) {
         for (const field of ["triggerWords", "jsonInfo", "logInfo"]) {
             if (field === "triggerWords") {
                 const existing = String(item.tags || item.triggerWords || "").trim();
-                const incoming = String(data?.triggerWords || "").trim();
-                if (!existing && incoming) {
-                    mplSetTriggerWords(item, incoming);
+                if (!existing && incomingWords) {
+                    mplSetTriggerWords(item, incomingWords);
                     changed = true;
                 }
                 continue;
@@ -2505,8 +2557,560 @@ function mplApplyMetadataData(node, name, data) {
             if (item.recommendedWeight !== recWeight) { item.recommendedWeight = recWeight; changed = true; }
             if (item.recommendedWeightSource !== recSource) { item.recommendedWeightSource = recSource; changed = true; }
         }
+        if (recText && item.recommendedWeightText !== recText) { item.recommendedWeightText = recText; changed = true; }
+    }
+    if (incomingWords) {
+        mplEachLoraItem((it) => {
+            if (!it || !it.name || mplMetadataNameKey(it.name) !== key) return;
+            if (!String(it.tags || it.triggerWords || "").trim()) mplSetTriggerWords(it, incomingWords);
+        });
     }
     return changed;
+}
+
+// 手输推荐权重（单值 / 范围）解析，规则与后端 _parse_weight_input 保持一致
+function mplParseWeightText(raw) {
+    const value = String(raw || "").replace(/[–—]/g, "-").trim();
+    if (!value) return { ok: true, weight: null, text: "" };
+    const fmt = (x) => String(Math.round(x * 100) / 100);
+    let m = value.match(/^([+-]?\d+(?:\.\d+)?)\s*(?:~|～|至|到|to|-)\s*([+-]?\d+(?:\.\d+)?)$/i);
+    if (m) {
+        const lo = Number(m[1]), hi = Number(m[2]);
+        if (!Number.isFinite(lo) || !Number.isFinite(hi) || !(lo < hi) || lo < -9 || hi > 9) return { ok: false };
+        return { ok: true, weight: (lo >= 0.01 && lo <= 1) ? Math.round(lo * 100) / 100 : null, text: `${fmt(lo)}~${fmt(hi)}` };
+    }
+    m = value.match(/^([+-]?\d+(?:\.\d+)?)$/);
+    if (m) {
+        const num = Number(m[1]);
+        if (num >= 0.01 && num <= 1) return { ok: true, weight: Math.round(num * 100) / 100, text: "" };
+        return { ok: false };
+    }
+    return { ok: false };
+}
+
+// 本会话按文件手动修改过的触发词/备注记录（含显式清空），防止被旧快照顶回
+const MPL_FILE_FIELD_EDITS = { words: {}, note: {} };
+
+function mplEachLoraItem(cb) {
+    const nodes = new Set();
+    const graphNodes = app?.graph?.nodes ?? app?.graph?._nodes ?? [];
+    graphNodes.forEach(n => {
+        if (n && (n.type === NODE_NAME || n.constructor?.type === NODE_NAME)) nodes.add(n);
+    });
+    nodes.forEach(node => {
+        (node?.loraData?.loras || []).forEach(it => { try { cb(it, node); } catch (e) {} });
+        (node?.loraData?.folders || []).forEach(folder => (folder?.loras || []).forEach(it => { try { cb(it, node); } catch (e) {} }));
+    });
+    const visitPreset = (value, depth = 0) => {
+        if (!value || depth > 6) return;
+        if (Array.isArray(value)) { value.forEach(v => visitPreset(v, depth + 1)); return; }
+        if (typeof value !== "object") return;
+        if (Array.isArray(value.loras)) value.loras.forEach(it => { try { cb(it, null); } catch (e) {} });
+        if (Array.isArray(value.folders)) visitPreset(value.folders, depth + 1);
+    };
+    try {
+        const presets = MPL_SIDEBAR?.presets;
+        if (Array.isArray(presets)) visitPreset(presets);
+        else if (presets && typeof presets === "object") Object.values(presets).forEach(v => visitPreset(v));
+    } catch (e) {}
+    return nodes;
+}
+
+function mplApplyRecommendedWeightEverywhere(loraName, rec = {}) {
+    const key = mplMetadataNameKey(loraName);
+    if (!key) return;
+    const weight = (typeof rec.weight === "number" && rec.weight > 0 && rec.weight <= 1) ? rec.weight : null;
+    const text = typeof rec.text === "string" ? rec.text.trim() : "";
+    const source = typeof rec.source === "string" ? rec.source.trim() : "";
+    const nodes = mplEachLoraItem((item) => {
+        if (!item || typeof item !== "object" || !item.name) return;
+        if (mplMetadataNameKey(item.name) !== key) return;
+        if (weight !== null) item.recommendedWeight = weight;
+        else if (item.recommendedWeight !== undefined) delete item.recommendedWeight;
+        if (text) item.recommendedWeightText = text;
+        else if (item.recommendedWeightText) delete item.recommendedWeightText;
+        if (source) item.recommendedWeightSource = source;
+        else if (item.recommendedWeightSource) delete item.recommendedWeightSource;
+    });
+    MPL_LM.info = MPL_LM.info || {};
+    for (const variant of new Set([
+        String(loraName),
+        String(loraName).replace(/\\/g, "/"),
+        String(loraName).replace(/\//g, "\\"),
+    ])) {
+        const entry = Object.assign({}, MPL_LM.info[variant] || {});
+        if (weight !== null) entry.recommended_weight = weight; else delete entry.recommended_weight;
+        entry.recommended_weight_text = text;
+        entry.recommended_weight_source = source;
+        entry.recommended_weight_checked = true;
+        entry.recommended_weight_ver = 2;
+        MPL_LM.info[variant] = entry;
+    }
+    nodes.forEach(node => {
+        try { node.renderEmbeddedList?.(); } catch (e) {}
+        try { node.updateWidget?.(); } catch (e) {}
+    });
+    try { mplRefreshAllSidebars(); } catch (e) {}
+}
+
+function mplApplyTriggerWordsEverywhere(loraName, words) {
+    const key = mplMetadataNameKey(loraName);
+    if (!key) return;
+    const value = String(words == null ? "" : words).trim();
+    MPL_FILE_FIELD_EDITS.words[key] = value;
+    const nodes = mplEachLoraItem((item) => {
+        if (!item || !item.name || mplMetadataNameKey(item.name) !== key) return;
+        if (String(item.tags || "") !== value || String(item.triggerWords || "") !== value) mplSetTriggerWords(item, value);
+    });
+    MPL_LM.info = MPL_LM.info || {};
+    for (const variant of new Set([
+        String(loraName), String(loraName).replace(/\\/g, "/"), String(loraName).replace(/\//g, "\\"),
+    ])) {
+        const entry = Object.assign({}, MPL_LM.info[variant] || {});
+        entry.trigger_words = value;
+        entry.trigger_words_set = true;
+        MPL_LM.info[variant] = entry;
+    }
+    nodes.forEach(node => {
+        try { node.renderEmbeddedList?.(); } catch (e) {}
+        try { node.updateWidget?.(); } catch (e) {}
+    });
+    try { mplRefreshAllSidebars(); } catch (e) {}
+}
+
+function mplApplyNoteEverywhere(loraName, note) {
+    const key = mplMetadataNameKey(loraName);
+    if (!key) return;
+    const value = String(note == null ? "" : note);
+    MPL_FILE_FIELD_EDITS.note[key] = value;
+    const nodes = mplEachLoraItem((item) => {
+        if (!item || !item.name || mplMetadataNameKey(item.name) !== key) return;
+        if (String(item.note || "") !== value) item.note = value;
+    });
+    MPL_LM.notes = MPL_LM.notes || {};
+    for (const variant of new Set([
+        String(loraName), String(loraName).replace(/\\/g, "/"), String(loraName).replace(/\//g, "\\"),
+    ])) {
+        if (value.trim()) MPL_LM.notes[variant] = value;
+        else delete MPL_LM.notes[variant];
+    }
+    MPL_LM.info = MPL_LM.info || {};
+    for (const variant of new Set([
+        String(loraName), String(loraName).replace(/\\/g, "/"), String(loraName).replace(/\//g, "\\"),
+    ])) {
+        const entry = Object.assign({}, MPL_LM.info[variant] || {});
+        entry.notes = value;
+        entry.notes_set = true;
+        MPL_LM.info[variant] = entry;
+    }
+    nodes.forEach(node => {
+        try { node.renderEmbeddedList?.(); } catch (e) {}
+        try { node.updateWidget?.(); } catch (e) {}
+    });
+    try { mplRefreshAllSidebars(); } catch (e) {}
+}
+
+// 跨工作流按 sidecar 文件对齐推荐权重（含范围）、触发词与备注
+function mplSyncRecommendedWeightFromInfo(node) {
+    const items = [
+        ...(node?.loraData?.loras || []),
+        ...(node?.loraData?.folders || []).flatMap(folder => folder?.loras || []),
+    ];
+    let changed = false;
+    for (const item of items) {
+        if (!item || !item.name) continue;
+        const fkey = mplMetadataNameKey(item.name);
+        const info = mplLmEntry(item.name);
+        if (info && Object.keys(info).length) {
+            const text = (typeof info.recommended_weight_text === "string" && info.recommended_weight_text.trim())
+                ? info.recommended_weight_text.trim() : "";
+            const weight = Number(info.recommended_weight);
+            const hasWeight = Number.isFinite(weight) && weight > 0 && weight <= 1;
+            const checked = info.recommended_weight_checked === true;
+            const verOk = Number(info.recommended_weight_ver) >= 2;
+            if (text) {
+                if (item.recommendedWeightText !== text) { item.recommendedWeightText = text; changed = true; }
+                if (hasWeight && item.recommendedWeight !== weight) { item.recommendedWeight = weight; changed = true; }
+                else if (!hasWeight && checked && verOk && item.recommendedWeight !== undefined) { delete item.recommendedWeight; changed = true; }
+                if (info.recommended_weight_source && item.recommendedWeightSource !== info.recommended_weight_source) {
+                    item.recommendedWeightSource = info.recommended_weight_source;
+                    changed = true;
+                }
+            } else if (hasWeight) {
+                if (item.recommendedWeight !== weight) { item.recommendedWeight = weight; changed = true; }
+                if (info.recommended_weight_source && item.recommendedWeightSource !== info.recommended_weight_source) {
+                    item.recommendedWeightSource = info.recommended_weight_source;
+                    changed = true;
+                }
+                if (checked && verOk && item.recommendedWeightText) { delete item.recommendedWeightText; changed = true; }
+            } else if (checked && verOk) {
+                if (item.recommendedWeight !== undefined) { delete item.recommendedWeight; changed = true; }
+                if (item.recommendedWeightText) { delete item.recommendedWeightText; changed = true; }
+                if (item.recommendedWeightSource) { delete item.recommendedWeightSource; changed = true; }
+            }
+        }
+        // 触发词按文件对齐（支持显式清空传播）
+        let wantWords = null;
+        if (Object.prototype.hasOwnProperty.call(MPL_FILE_FIELD_EDITS.words, fkey)) wantWords = MPL_FILE_FIELD_EDITS.words[fkey];
+        else if (info && info.trigger_words_set === true) {
+            wantWords = String(info.trigger_words == null ? "" : info.trigger_words).trim();
+        } else {
+            const w = String(info?.trigger_words || info?.triggerWords || "").trim();
+            if (w && !String(item.tags || item.triggerWords || "").trim()) wantWords = w;
+        }
+        if (wantWords !== null && (String(item.tags || "") !== wantWords || String(item.triggerWords || "") !== wantWords)) {
+            mplSetTriggerWords(item, wantWords);
+            changed = true;
+        }
+        // 备注按文件对齐（支持显式清空传播）
+        let wantNote = null;
+        if (Object.prototype.hasOwnProperty.call(MPL_FILE_FIELD_EDITS.note, fkey)) wantNote = MPL_FILE_FIELD_EDITS.note[fkey];
+        else {
+            const n = String(mplNoteFor(item.name) || "").trim();
+            if (n) wantNote = n;
+            else if (info && info.notes_set === true) wantNote = "";
+        }
+        if (wantNote !== null && String(item.note || "") !== wantNote) { item.note = wantNote; changed = true; }
+    }
+    return changed;
+}
+
+function mplSyncRecommendedWeightAllNodes() {
+    const graphNodes = app?.graph?.nodes ?? app?.graph?._nodes ?? [];
+    let touched = 0;
+    graphNodes.forEach(node => {
+        try {
+            if (!node || (node.type !== NODE_NAME && node.constructor?.type !== NODE_NAME) || !node.loraData) return;
+            if (mplSyncRecommendedWeightFromInfo(node)) {
+                touched++;
+                node.renderEmbeddedList?.();
+                node.updateWidget?.();
+            }
+        } catch (e) {}
+    });
+    return touched;
+}
+
+// 通用「可拖动且不出屏」弹窗拖拽（适用于编辑窗等）
+function mplClampDialogPos(dialog, x, y) {
+    const w = dialog.offsetWidth || 0, h = dialog.offsetHeight || 0;
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - w - pad);
+    const maxY = Math.max(pad, window.innerHeight - h - pad);
+    dialog.style.left = Math.min(Math.max(pad, x), maxX) + "px";
+    dialog.style.top = Math.min(Math.max(pad, y), maxY) + "px";
+}
+function mplAttachDialogDrag(dialog, handles, opts) {
+    if (!dialog || !handles) return () => {};
+    const list = (Array.isArray(handles) ? handles : [handles]).filter(Boolean);
+    if (!list.length || dialog.__mplDragBound) return () => {};
+    dialog.__mplDragBound = true;
+    if (!opts || opts.cursor !== false) {
+        list.forEach((h) => { h.style.cursor = "move"; h.style.touchAction = "none"; });
+    }
+    let dragging = false, offX = 0, offY = 0, sx = 0, sy = 0;
+    const pt = (e) => (e.touches && e.touches[0]) || e;
+    const start = (e) => {
+        if (e.button != null && e.button !== 0) return;
+        const t = e.target;
+        if (t && t.closest && t.closest("input,textarea,select,button,a,[contenteditable='true'],[data-mpl-nodrag]")) return;
+        const r = dialog.getBoundingClientRect();
+        const p = pt(e);
+        offX = p.clientX - r.left;
+        offY = p.clientY - r.top;
+        sx = p.clientX;
+        sy = p.clientY;
+        dragging = true;
+        dialog.__mplDragMoved = false;
+        dialog.style.position = "fixed";
+        dialog.style.margin = "0";
+        dialog.style.transform = "none";
+        dialog.style.right = "auto";
+        dialog.style.bottom = "auto";
+        dialog.style.left = r.left + "px";
+        dialog.style.top = r.top + "px";
+        e.preventDefault();
+    };
+    const move = (e) => {
+        if (!dragging || !dialog.isConnected) return;
+        const p = pt(e);
+        if (Math.abs(p.clientX - sx) > 3 || Math.abs(p.clientY - sy) > 3) dialog.__mplDragMoved = true;
+        mplClampDialogPos(dialog, p.clientX - offX, p.clientY - offY);
+        e.preventDefault();
+    };
+    const end = () => {
+        if (!dragging) return;
+        dragging = false;
+        setTimeout(() => { dialog.__mplDragMoved = false; }, 0);
+    };
+    list.forEach((h) => {
+        h.addEventListener("mousedown", start);
+        h.addEventListener("touchstart", start, { passive: false });
+    });
+    window.addEventListener("mousemove", move, true);
+    window.addEventListener("touchmove", move, true);
+    window.addEventListener("mouseup", end, true);
+    window.addEventListener("touchend", end, true);
+    window.addEventListener("blur", end);
+    return () => {
+        dialog.__mplDragBound = false;
+        list.forEach((h) => {
+            h.removeEventListener("mousedown", start);
+            h.removeEventListener("touchstart", start);
+        });
+        window.removeEventListener("mousemove", move, true);
+        window.removeEventListener("touchmove", move, true);
+        window.removeEventListener("mouseup", end, true);
+        window.removeEventListener("touchend", end, true);
+        window.removeEventListener("blur", end);
+    };
+}
+
+// ---------- LoRA 路径保守重匹配（磁铁按钮，适配 Magic Assistant 暗黑弹窗与桌面端） ----------
+const MPL_RELINK_MAGNET_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.9 3.2V11.3A8.1 8.1 0 0 0 20.1 11.3V3.2H16.2V11.3A4.2 4.2 0 0 1 7.8 11.3V3.2Z"/><path d="M3.9 6.8H7.8"/><path d="M16.2 6.8H20.1"/></svg>';
+function mplBuildRelinkIndex(files) {
+    const exact = new Set();
+    const byKey = new Map();
+    const names = new Map();
+    const pathKey = (v) => String(v || "").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "");
+    const baseOf = (v) => pathKey(v).split("/").pop();
+    const normKey = (v) => pathKey(v).toLowerCase();
+    for (const file of (Array.isArray(files) ? files : [])) {
+        if (typeof file !== "string" || !baseOf(file)) continue;
+        exact.add(file);
+        const k = normKey(file);
+        if (!byKey.has(k)) byKey.set(k, file);
+        const bn = baseOf(file).toLowerCase();
+        if (!names.has(bn)) names.set(bn, []);
+        names.get(bn).push(file);
+    }
+    const resolve = (old) => {
+        const k = normKey(old);
+        if (!k) return "";
+        const hit = byKey.get(k);
+        if (hit) return hit;
+        if (!MPL_LORA_FILE_RE.test(k)) return byKey.get(k + ".safetensors") || "";
+        return "";
+    };
+    const lookup = (old) => {
+        if (typeof old !== "string" || !old.trim()) return { target: old };
+        const hit = resolve(old);
+        if (hit) return { target: hit };
+        const oldBase = baseOf(old);
+        const oldBaseLow = oldBase.toLowerCase();
+        let candidates = names.get(oldBaseLow) || [];
+        if (!candidates.length && !MPL_LORA_FILE_RE.test(oldBaseLow)) {
+            candidates = names.get(oldBaseLow + ".safetensors") || [];
+        }
+        // 保守规则：仅当本机恰好只有一个同名同扩展名文件时自动绑定，否则交由用户选择
+        if (candidates.length === 1) {
+            const candBaseLow = baseOf(candidates[0]).toLowerCase();
+            if (candBaseLow === oldBaseLow || (!MPL_LORA_FILE_RE.test(oldBaseLow) && candBaseLow === oldBaseLow + ".safetensors")) {
+                return { target: candidates[0] };
+            }
+        }
+        return { candidates };
+    };
+    return { exact, byKey, resolve, lookup };
+}
+
+function mplShowRelinkPickerModal(collisions) {
+    return new Promise((resolve) => {
+        document.querySelectorAll(".mpl-relink-picker-overlay").forEach(el => el.remove());
+        const overlay = document.createElement("div");
+        overlay.className = "ma-modal-backdrop mpl-relink-picker-overlay";
+        overlay.style.cssText = "position:fixed;inset:0;z-index:10080;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;";
+        const box = document.createElement("div");
+        box.className = "ma-modal ma-modal-static-anim";
+        box.style.cssText = "box-sizing:border-box;width:min(620px,94vw);max-height:82vh;display:flex;flex-direction:column;background:#111114;border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,.78);color:#f4f4f5;font:12.5px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;overflow:hidden;";
+        const head = document.createElement("div");
+        head.style.cssText = "padding:13px 18px;background:#151519;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:10px;";
+        const title = document.createElement("div");
+        title.textContent = "🧲 选择重名 LoRA 路径";
+        title.style.cssText = "font-size:14px;font-weight:650;flex:1;";
+        const closeX = document.createElement("button");
+        closeX.type = "button"; closeX.className = "ma-btn"; closeX.textContent = "✕";
+        closeX.style.cssText = "padding:2px 8px;background:transparent;border-color:transparent;color:#a1a1aa;";
+        head.append(title, closeX);
+
+        const body = document.createElement("div");
+        body.style.cssText = "padding:14px 18px;display:flex;flex-direction:column;gap:10px;overflow:auto;flex:1;";
+        const tip = document.createElement("div");
+        tip.textContent = "以下缺失 LoRA 在本地存在多个同名文件，请指定要绑定的路径（或选择跳过）：";
+        tip.style.cssText = "font-size:11.5px;color:#a1a1aa;";
+        body.appendChild(tip);
+
+        const picks = [];
+        collisions.forEach(({ oldName, candidates }) => {
+            const card = document.createElement("div");
+            card.style.cssText = "padding:9px 11px;background:#18181c;border:1px solid rgba(255,255,255,0.08);border-radius:8px;display:flex;flex-direction:column;gap:6px;";
+            const lbl = document.createElement("div");
+            lbl.textContent = `原路径：${oldName}`;
+            lbl.style.cssText = "font:12px Consolas,monospace;color:#fca5a5;word-break:break-all;";
+            const sel = document.createElement("select");
+            sel.className = "ma-select";
+            sel.style.cssText = "width:100%;background:#09090b;border:1px solid rgba(255,255,255,0.14);border-radius:6px;color:#f4f4f5;padding:6px 8px;font-size:12px;";
+            const skipOpt = document.createElement("option");
+            skipOpt.value = "";
+            skipOpt.textContent = "（跳过，保持原路径）";
+            sel.appendChild(skipOpt);
+            candidates.forEach((cand) => {
+                const opt = document.createElement("option");
+                opt.value = cand;
+                opt.textContent = cand;
+                sel.appendChild(opt);
+            });
+            if (candidates.length) sel.value = candidates[0];
+            card.append(lbl, sel);
+            body.appendChild(card);
+            picks.push({ oldName, sel });
+        });
+
+        const foot = document.createElement("div");
+        foot.style.cssText = "padding:11px 18px;background:#151519;border-top:1px solid rgba(255,255,255,0.08);display:flex;justify-content:flex-end;gap:8px;";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button"; cancelBtn.className = "ma-btn"; cancelBtn.textContent = "取消";
+        const okBtn = document.createElement("button");
+        okBtn.type = "button"; okBtn.className = "ma-btn ma-btn-primary"; okBtn.textContent = "应用重匹配";
+        foot.append(cancelBtn, okBtn);
+
+        const done = (val) => {
+            overlay.remove();
+            resolve(val);
+        };
+        closeX.onclick = () => done(null);
+        cancelBtn.onclick = () => done(null);
+        okBtn.onclick = () => {
+            const map = new Map();
+            picks.forEach(({ oldName, sel }) => {
+                if (sel.value) map.set(oldName, sel.value);
+            });
+            done(map);
+        };
+        box.append(head, body, foot);
+        overlay.appendChild(box);
+        ["pointerdown", "mousedown", "click", "dblclick", "wheel", "keydown"].forEach(ev => {
+            overlay.addEventListener(ev, (e) => e.stopPropagation(), { passive: ev === "wheel" });
+        });
+        document.body.appendChild(overlay);
+    });
+}
+
+const MPL_RELINK_BUBBLES = new Set();
+let MPL_RELINK_DISMISS_BOUND = false;
+function mplDismissRelinkBubbles() {
+    MPL_RELINK_BUBBLES.forEach(b => { clearTimeout(b.__t); b.remove(); });
+    MPL_RELINK_BUBBLES.clear();
+}
+function mplShowRelinkBubble(anchor, text, ms = 1400) {
+    try {
+        if (!MPL_RELINK_DISMISS_BOUND && typeof document !== "undefined") {
+            MPL_RELINK_DISMISS_BOUND = true;
+            document.addEventListener("pointerdown", (ev) => {
+                if (ev?.target?.closest?.(".mpl-ms-relink")) return;
+                mplDismissRelinkBubbles();
+            }, true);
+            document.addEventListener("wheel", mplDismissRelinkBubbles, { capture: true, passive: true });
+            document.addEventListener("keydown", mplDismissRelinkBubbles, true);
+            window.addEventListener("blur", mplDismissRelinkBubbles);
+        }
+        mplDismissRelinkBubbles();
+        const b = document.createElement("div");
+        b.className = "mpl-relink-tip";
+        b.textContent = text;
+        b.style.cssText = "position:fixed;z-index:100000;max-width:260px;padding:6px 10px;border-radius:8px;font-size:11.5px;line-height:1.5;color:#f4f4f5;background:#18181c;border:1px solid rgba(255,255,255,0.14);box-shadow:0 8px 24px rgba(0,0,0,.55);pointer-events:none;white-space:normal;";
+        document.body.appendChild(b);
+        if (anchor && anchor.getBoundingClientRect) {
+            const rect = anchor.getBoundingClientRect();
+            let left = rect.right + 10;
+            if (left + 260 > window.innerWidth - 8) left = Math.max(8, window.innerWidth - 268);
+            b.style.left = Math.round(left) + "px";
+            b.style.top = Math.round(rect.top + rect.height / 2) + "px";
+            b.style.transform = "translateY(-50%)";
+        } else {
+            b.style.left = "50%"; b.style.bottom = "56px"; b.style.transform = "translateX(-50%)";
+        }
+        MPL_RELINK_BUBBLES.add(b);
+        b.__t = setTimeout(() => { MPL_RELINK_BUBBLES.delete(b); b.remove(); }, ms || 60000);
+    } catch (_) {}
+}
+
+async function mplRelinkNodeLoras(node, anchorBtn) {
+    if (!node || !node.loraData) return;
+    mplShowRelinkBubble(anchorBtn, "正在扫描本地 LoRA…", 0);
+    try {
+        await loadLoraNameList(true);
+        const files = Array.isArray(loraNamesOptionsCache) ? loraNamesOptionsCache : [];
+        if (!files.length) {
+            mplShowRelinkBubble(anchorBtn, "未获取到本地 LoRA 列表，请检查目录。", 1800);
+            return;
+        }
+        const index = mplBuildRelinkIndex(files);
+        const allRows = [
+            ...(node.loraData.loras || []),
+            ...(node.loraData.folders || []).flatMap(f => f?.loras || []),
+        ].filter(r => r && typeof r.name === "string" && r.name.trim());
+        const uniqueNames = [...new Set(allRows.map(r => r.name))];
+        const autoMap = new Map();
+        const collisions = [];
+        let missingTotal = 0;
+        let unresolvedNoCand = 0;
+        for (const oldName of uniqueNames) {
+            const hit = index.resolve(oldName);
+            if (hit) {
+                if (hit !== oldName) autoMap.set(oldName, hit);
+                continue;
+            }
+            missingTotal++;
+            const res = index.lookup(oldName);
+            if (res.target && res.target !== oldName) {
+                autoMap.set(oldName, res.target);
+            } else if (res.candidates && res.candidates.length > 1) {
+                collisions.push({ oldName, candidates: res.candidates });
+            } else {
+                unresolvedNoCand++;
+            }
+        }
+        if (collisions.length) {
+            mplDismissRelinkBubbles();
+            const chosen = await mplShowRelinkPickerModal(collisions);
+            if (chosen === null) {
+                mplShowRelinkBubble(anchorBtn, "已取消本轮匹配", 1200);
+                return;
+            }
+            chosen.forEach((v, k) => autoMap.set(k, v));
+        }
+        let changedRows = 0;
+        for (const r of allRows) {
+            const next = autoMap.get(r.name);
+            if (next && next !== r.name) {
+                r.name = next;
+                changedRows++;
+            }
+        }
+        if (changedRows > 0) {
+            node.updateWidget?.();
+            mplUpdateMissingLoraState(node);
+            mplRefreshOfficialMissingModels();
+            node.renderEmbeddedList?.();
+            node.graph?.setDirtyCanvas?.(true, true);
+            const stillMissing = Array.isArray(node._mplMissingLoras) ? node._mplMissingLoras.length : 0;
+            mplShowRelinkBubble(
+                anchorBtn,
+                stillMissing > 0
+                    ? `已重新匹配 ${changedRows} 行，仍有 ${stillMissing} 个未找到。保存工作流后生效。`
+                    : `已重新匹配 ${changedRows} 行，所有路径均已定位。保存工作流后生效。`,
+                2200
+            );
+        } else if (missingTotal === 0) {
+            mplShowRelinkBubble(anchorBtn, "所有 LoRA 路径均有效，无需重匹配", 1400);
+        } else {
+            mplShowRelinkBubble(anchorBtn, `仍有 ${missingTotal} 个缺失 LoRA，本机未找到同名文件`, 1800);
+        }
+    } catch (e) {
+        console.warn("[MagicPowerLora] 路径重匹配失败:", e);
+        mplShowRelinkBubble(anchorBtn, "重新匹配未完成，请检查 LoRA 列表与控制台。", 1800);
+    }
 }
 
 function mplMetadataTypes(settings) {
@@ -2544,13 +3148,17 @@ function mplMetadataHasLm(name, metadata) {
 }
 
 function mplMetadataHasRec(name, metadata) {
-    const value = metadata?.[mplMetadataNameKey(name)]?.recommended_weight;
-    return typeof value === "number" && value > 0;
+    const entry = metadata?.[mplMetadataNameKey(name)];
+    if (!entry) return false;
+    if (typeof entry.recommended_weight === "number" && entry.recommended_weight > 0) return true;
+    return typeof entry.recommended_weight_text === "string" && entry.recommended_weight_text.trim() !== "";
 }
 
 function mplMetadataRecNeeded(name, settings, metadata) {
     const entry = metadata?.[mplMetadataNameKey(name)];
-    if (settings.download_rec === false || !entry || mplMetadataHasRec(name, metadata)) return false;
+    if (settings.download_rec === false || !entry) return false;
+    if (entry.recommended_weight_stale === true) return true;
+    if (mplMetadataHasRec(name, metadata)) return false;
     return entry.recommended_weight_available === true;
 }
 
@@ -2603,6 +3211,16 @@ function mplMergeMetadataFieldStates(name, result, metadata, fieldStates, reques
     const key = mplMetadataNameKey(name);
     metadata[key] ||= {};
     fieldStates[key] ||= {};
+    const data = result?.data || {};
+    const recW = (typeof data.recommendedWeight === "number" && data.recommendedWeight > 0) ? data.recommendedWeight : null;
+    const recText = (typeof data.recommendedWeightText === "string" && data.recommendedWeightText.trim())
+        ? data.recommendedWeightText.trim() : "";
+    if (recW !== null) metadata[key].recommended_weight = recW;
+    if (recText) metadata[key].recommended_weight_text = recText;
+    if (recW !== null || recText || data.recommendedWeightSkipped === true) {
+        metadata[key].recommended_weight_available = false;
+        metadata[key].recommended_weight_stale = false;
+    }
     const requested = new Set(requestedTypes);
     for (const type of result.saved || []) {
         metadata[key][type] = true;
@@ -2648,7 +3266,7 @@ function mplMetadataPreflight(names, selected, settings, metadata, fieldStates =
     const selectedNames = names.filter(name => selected.has(mplMetadataNameKey(name)));
     const actionableNames = selectedNames.filter(name => mplMetadataNeeds(name, settings, metadata, fieldStates));
     const issues = selectedNames.filter(name => mplMetadataLocalIssues(name, settings, metadata, fieldStates)).length;
-    const notFound = selectedNames.filter(name => mplMetadataAllSettled(name, settings, metadata, fieldStates)).length;
+    const notFound = selectedNames.filter(name => mplMetadataAllSettled(name, settings, metadata, fieldStates) && !mplMetadataRecNeeded(name, settings, metadata)).length;
     const complete = selectedNames.filter(name => !mplMetadataNeeds(name, settings, metadata, fieldStates) && !mplMetadataLocalIssues(name, settings, metadata, fieldStates) && !mplMetadataAllSettled(name, settings, metadata, fieldStates)).length;
     return { scoped: names.length, selected: selectedNames.length, need: actionableNames.length, complete, issues, notFound, names: selectedNames, actionableNames };
 }
@@ -2662,7 +3280,7 @@ function mplMetadataHasSharedSelection(names, sharedInfo) {
 }
 
 function mplMetadataGraphNodes(origin) {
-    const nodes = (app?.graph?._nodes || []).filter(node => node?.type === NODE_NAME || node?.constructor?.type === NODE_NAME);
+    const nodes = (app?.graph?.nodes ?? app?.graph?._nodes ?? []).filter(node => node?.type === NODE_NAME || node?.constructor?.type === NODE_NAME);
     return [...new Set([origin, ...nodes])];
 }
 
@@ -3575,7 +4193,7 @@ app.registerExtension({
 
                 // 画布上有多个 MagicPowerLoraLoader 节点时，支持选择目标节点
                 let targetNode = this;
-                const allLoaderNodes = (app?.graph?._nodes || []).filter(
+                const allLoaderNodes = (app?.graph?.nodes ?? app?.graph?._nodes ?? []).filter(
                     n => n && (n.type === NODE_NAME || n.constructor?.type === NODE_NAME)
                 );
                 if (allLoaderNodes.length > 1) {
@@ -4343,14 +4961,22 @@ app.registerExtension({
                     .mpl-lora-clip-weight:hover { border-color: rgba(99,102,241,0.5); color: #f4f4f5; }
                     .mpl-lora-clip-weight.mpl-clip-custom { border-color: rgba(16,185,129,0.5); background: rgba(16,185,129,0.12); color: #6ee7b7; }
                     .mpl-lora-rec-weight {
-                        flex: 0 0 auto; height: 22px; padding: 0 5px; box-sizing: border-box;
-                        display: inline-flex; align-items: center; justify-content: center;
-                        border: 1px solid rgba(16,185,129,0.36); border-radius: 6px; background: rgba(16,185,129,0.10);
-                        color: #6ee7b7; font: 10px Consolas, monospace; cursor: pointer; user-select: none; white-space: nowrap;
-                        transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+                        flex: 0 0 82px; width: 82px; min-width: 82px; max-width: 82px; height: 22px;
+                        box-sizing: border-box; display: flex; align-items: center; justify-content: center;
+                        line-height: 1; white-space: nowrap; background: none; border: 0; padding: 0; overflow: hidden;
                     }
-                    .mpl-lora-rec-weight:hover { border-color: rgba(16,185,129,0.68); background: rgba(16,185,129,0.2); color: #a7f3d0; }
-                    .mpl-lora-rec-weight.is-applied { border-color: rgba(16,185,129,0.22); background: rgba(16,185,129,0.06); color: #86efac; opacity: 0.78; }
+                    .mpl-lora-rec-weight .mpl-rec-pill {
+                        max-width: 100%; box-sizing: border-box; padding: 2px 6px; border-radius: 7px;
+                        font: 600 10px/14px Consolas, "JetBrains Mono", monospace; letter-spacing: 0;
+                        box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 1px 2px rgba(0,0,0,0.25);
+                        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block;
+                        user-select: none; transition: filter 0.12s ease, box-shadow 0.12s ease;
+                    }
+                    .mpl-lora-rec-weight .mpl-rec-pill:hover { filter: brightness(1.18); }
+                    .mpl-lora-row.mpl-row-render-fallback {
+                        color: #fca5a5; font-size: 11px; padding: 4px 8px;
+                        background: rgba(239,68,68,0.08); border: 1px dashed rgba(239,68,68,0.4);
+                    }
                     .mpl-lora-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: 4px; }
                     .mpl-btn-add { flex: 1.4; background: #6366f1; border: none; color: white; border-radius: 6px; height: 28px; cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap; }
                     .mpl-btn-add:hover { background: #818cf8; }
@@ -4400,6 +5026,13 @@ app.registerExtension({
                         border-radius: 6px; background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.42);
                         color: #fca5a5; font-size: 11px; line-height: 1; cursor: pointer;
                     }
+                    .mpl-ms-relink {
+                        flex: 0 0 auto; width: 22px; height: 22px; padding: 0;
+                        display: inline-flex; align-items: center; justify-content: center;
+                        border-radius: 6px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12);
+                        color: #94a3b8; cursor: pointer; transition: border-color 0.14s, color 0.14s, background 0.14s;
+                    }
+                    .mpl-ms-relink:hover { border-color: rgba(99,102,241,0.55); background: rgba(99,102,241,0.14); color: #e4e4e7; }
                     .mpl-top-drop-active { box-shadow: 0 0 0 2px rgba(99,102,241,0.75) inset !important; border-radius: 8px; }
                     .mpl-top-drop-before { box-shadow: inset 0 4px 0 0 var(--mpl-folder-drop-color, #ffd166) !important; }
                     .mpl-top-drop-after { box-shadow: inset 0 -4px 0 0 var(--mpl-folder-drop-color, #ffd166) !important; }
@@ -4466,6 +5099,11 @@ app.registerExtension({
                     .mpl-metadata-status { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 10px; white-space: nowrap; font-weight: 500; }
                     .mpl-metadata-present { color: #34d399; background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.3); }
                     .mpl-metadata-missing { color: #fbbf24; background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.3); }
+                    .mpl-metadata-recbadge {
+                        display: inline-block; flex: 0 0 auto; padding: 1px 5px; border-radius: 4px;
+                        font-size: 10px; line-height: 1.35; white-space: nowrap; cursor: help;
+                        color: #c4b5fd; background: rgba(139,92,246,0.16); border: 1px solid rgba(139,92,246,0.38);
+                    }
                     .mpl-metadata-unavailable { color: #a1a1aa; background: #222228; border: 1px solid rgba(255,255,255,0.08); }
                     .mpl-metadata-progress { padding: 9px 16px; border-top: 1px solid rgba(255,255,255,0.07); display: flex; align-items: center; gap: 10px; background: #0d0d10; flex-shrink: 0; }
                     .mpl-metadata-progress-text { width: 125px; min-width: 0; font-size: 11px; color: #a1a1aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -4696,6 +5334,18 @@ app.registerExtension({
                         };
                     } catch(e) {}
                 }
+                try {
+                    const _applyWeightSync = () => {
+                        try {
+                            if (mplSyncRecommendedWeightFromInfo(this)) {
+                                this.renderEmbeddedList?.();
+                                this.updateWidget?.();
+                            }
+                        } catch (e) {}
+                    };
+                    if (MPL_LM.loaded) setTimeout(_applyWeightSync, 0);
+                    else mplLoadExtraInfo().then(_applyWeightSync).catch(() => {});
+                } catch (e) {}
                 if (this.widgets_values && this.widgets_values.length > 3 && this.widgets_values[3] !== undefined && this.widgets_values[3] !== "") {
                     if (this._int8ModeWidget) this._int8ModeWidget.value = "none";
                 }
@@ -4933,6 +5583,20 @@ app.registerExtension({
                 };
                 masterBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
                 bar.appendChild(masterBtn);
+                const relinkBtn = document.createElement("button");
+                relinkBtn.type = "button";
+                relinkBtn.className = "mpl-ms-relink";
+                relinkBtn.innerHTML = MPL_RELINK_MAGNET_SVG;
+                const missCnt = Array.isArray(this._mplMissingLoras) ? this._mplMissingLoras.length : 0;
+                relinkBtn.title = missCnt > 0
+                    ? `还有 ${missCnt} 行指向本机不存在的 LoRA。点这里重新扫描并修复移动后的路径`
+                    : "重新扫描本地 LoRA，修复移动后的路径；重名时手动选择";
+                relinkBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    void mplRelinkNodeLoras(this, relinkBtn);
+                };
+                relinkBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+                bar.appendChild(relinkBtn);
                 this._mplRefreshStatusBar(bar);
                 return bar;
             };
@@ -4940,21 +5604,29 @@ app.registerExtension({
             // 只在真的「没接入工作流」时给出提示（不常驻显示节点 ID）
             nodeType.prototype._mplLinkStatus = function() {
                 const outs = this.outputs || [];
-                const outCount = (i) => {
-                    const o = outs[i];
-                    return o && Array.isArray(o.links) ? o.links.length : 0;
+                const isOutConnected = (node, i) => {
+                    if (node.graph && typeof node.isOutputConnected === "function") {
+                        return Boolean(node.isOutputConnected(i));
+                    }
+                    const o = (node.outputs || [])[i];
+                    return !!(o && Array.isArray(o.links) && o.links.length);
                 };
-                const anyOut = outs.some((o, i) => outCount(i) > 0);
-                const modelIn = (this.inputs || []).find(i => i.name === "model");
-                const hasModelIn = !!(modelIn && modelIn.link !== null && modelIn.link !== undefined && modelIn.link !== false);
+                const isInConnected = (node, name) => {
+                    const idx = (node.inputs || []).findIndex(i => i.name === name);
+                    if (idx < 0) return false;
+                    if (node.graph && typeof node.isInputConnected === "function") {
+                        return Boolean(node.isInputConnected(idx));
+                    }
+                    const inp = node.inputs[idx];
+                    return !!(inp && inp.link !== null && inp.link !== undefined && inp.link !== false);
+                };
+                const anyOut = outs.some((o, i) => isOutConnected(this, i));
+                const hasModelIn = isInConnected(this, "model");
                 let activePeer = null;
                 try {
-                    const same = (app?.graph?._nodes || []).filter(n => n && n !== this && (n.type === NODE_NAME || n.constructor?.type === NODE_NAME));
-                    activePeer = same.find(n => {
-                        const mIn = (n.inputs || []).find(i => i.name === "model");
-                        const mOut = (n.outputs || [])[0];
-                        return !!(mIn && mIn.link != null && mOut && Array.isArray(mOut.links) && mOut.links.length);
-                    }) || null;
+                    const graphNodes = app?.graph?.nodes ?? app?.graph?._nodes ?? [];
+                    const same = graphNodes.filter(n => n && n !== this && (n.type === NODE_NAME || n.constructor?.type === NODE_NAME));
+                    activePeer = same.find(n => isInConnected(n, "model") && isOutConnected(n, 0)) || null;
                 } catch (e) {}
                 if (!anyOut) {
                     return {
@@ -4964,7 +5636,7 @@ app.registerExtension({
                             (activePeer ? " 单击可定位画布上已接入工作流的那一个加载器。" : ""),
                     };
                 }
-                if (!hasModelIn && outCount(4) === 0) {
+                if (!hasModelIn && !isOutConnected(this, 4)) {
                     return {
                         detached: true,
                         activePeer,
@@ -5413,8 +6085,17 @@ app.registerExtension({
 
                         if (!folder.collapsed) {
                             folder.loras.forEach((lora, lIdx) => {
-                                const row = this.createLoraRow(lora, 'folder', fIdx, lIdx);
-                                row.querySelector(".del").onclick = () => {
+                                let row;
+                                try { row = this.createLoraRow(lora, 'folder', fIdx, lIdx); }
+                                catch (err) {
+                                    console.warn("[MagicPowerLora] LoRA 行渲染失败，已降级显示:", lora && lora.name, err);
+                                    row = document.createElement("div");
+                                    row.className = "mpl-lora-row mpl-row-render-fallback";
+                                    row.textContent = String(lora && lora.name || "（未命名 LoRA）") + " · 渲染异常";
+                                    row.title = "此行渲染出错，请查看控制台日志；其它行不受影响";
+                                }
+                                const delEl = row.querySelector(".del");
+                                if (delEl) delEl.onclick = () => {
                                     if (this._previewTimeout) { clearTimeout(this._previewTimeout); this._previewTimeout = null; }
                                     if (this._previewDiv) { this._previewDiv.remove(); this._previewDiv = null; }
                                     document.querySelectorAll('.mpl-lora-preview').forEach(p => p.remove());
@@ -5431,12 +6112,21 @@ app.registerExtension({
                         const lIdx = _rootLoras.findIndex(l => this._uidFor(l) === uid);
                         if (lIdx < 0) return;
                         const lora = _rootLoras[lIdx];
-                        const row = this.createLoraRow(lora, 'root', -1, lIdx);
+                        let row;
+                        try { row = this.createLoraRow(lora, 'root', -1, lIdx); }
+                        catch (err) {
+                            console.warn("[MagicPowerLora] LoRA 行渲染失败，已降级显示:", lora && lora.name, err);
+                            row = document.createElement("div");
+                            row.className = "mpl-lora-row mpl-row-render-fallback";
+                            row.textContent = String(lora && lora.name || "（未命名 LoRA）") + " · 渲染异常";
+                            row.title = "此行渲染出错，请查看控制台日志；其它行不受影响";
+                        }
                         row.classList.add("root-item");
                         const topHandle = row.querySelector(".mpl-sort-handle");
                         if (topHandle) { _mkTopDragHandle(topHandle, tok, row, { mime: "application/x-mpl-lora", value: { name: lora.name } }); }
                         _bindTopDropTarget(row, tok);
-                        row.querySelector(".del").onclick = () => {
+                        const delEl = row.querySelector(".del");
+                        if (delEl) delEl.onclick = () => {
                             if (this._previewTimeout) { clearTimeout(this._previewTimeout); this._previewTimeout = null; }
                             if (this._previewDiv) { this._previewDiv.remove(); this._previewDiv = null; }
                             document.querySelectorAll('.mpl-lora-preview').forEach(p => p.remove());
@@ -5614,11 +6304,19 @@ app.registerExtension({
 
                 if (isKleinActive) return;
 
-                const isKleinModelConnected = this.inputs?.some(input => {
-                    if (!input.link) return false;
-                    const link = app.graph.links?.[input.link];
+                const graph = this.graph || app.graph;
+                const isKleinModelConnected = this.inputs?.some((input, idx) => {
+                    let link = null;
+                    if (this.graph && typeof this.getInputLink === "function") {
+                        link = this.getInputLink(idx) || null;
+                    } else if (input.link != null && graph) {
+                        link = graph.getLink?.(input.link)
+                            ?? graph.links?.get?.(input.link)
+                            ?? graph.links?.[input.link]
+                            ?? null;
+                    }
                     if (!link) return false;
-                    const originNode = app.graph.getNodeById(link.origin_id);
+                    const originNode = graph?.getNodeById?.(link.origin_id);
                     return originNode?.type === "MagicKleinLoader";
                 });
 
@@ -5869,6 +6567,22 @@ app.registerExtension({
                 } catch (e) {
                     console.error("读取本地文件时出错:", e);
                 }
+
+                // 实时拉取该 LoRA 最新 sidecar 信息，避免启动缓存过期
+                try {
+                    const infoResp = await api.fetchApi(`/ma/lora/info?name=${encodeURIComponent(loraName)}`)
+                        .then(r => r.json()).catch(() => null);
+                    if (infoResp && infoResp.status === "success" && infoResp.info && Object.keys(infoResp.info).length) {
+                        MPL_LM.info = MPL_LM.info || {};
+                        for (const variant of new Set([
+                            String(loraName),
+                            String(loraName).replace(/\\/g, "/"),
+                            String(loraName).replace(/\//g, "\\"),
+                        ])) MPL_LM.info[variant] = infoResp.info;
+                    }
+                } catch (e) {
+                    console.warn("[MagicPowerLora] 读取该 LoRA 最新信息失败:", e);
+                }
                 
                 // 创建遮罩层
                 const overlay = document.createElement("div");
@@ -5927,6 +6641,7 @@ app.registerExtension({
 
                 title.onclick = async (e) => {
                     e.stopPropagation();
+                    if (dialog.__mplDragMoved) return;
                     const ok = await copyText(lmTitle || loraStem);
                     const prev = title.textContent;
                     title.textContent = ok ? "✓ 已复制标题" : "复制失败";
@@ -6116,6 +6831,9 @@ app.registerExtension({
                         newLora.recommendedWeight = _addRec;
                         newLora.recommendedWeightSource = lmInfo.recommended_weight_source || "作者推荐";
                     }
+                    const _addRecText = (typeof lmInfo.recommended_weight_text === "string" && lmInfo.recommended_weight_text.trim())
+                        ? lmInfo.recommended_weight_text.trim() : "";
+                    if (_addRecText) newLora.recommendedWeightText = _addRecText;
                     this.loraData.loras.push(newLora);
                     this.renderEmbeddedList();
                     this.updateWidget();
@@ -6141,13 +6859,10 @@ app.registerExtension({
                 const baseModelSpan = document.createElement("span");
                 baseModelSpan.textContent = `基础模型: ${String(lmInfo.base_model || "").trim() || "—"}`;
                 const _infoRecW = Number(lmInfo.recommended_weight ?? lora?.recommendedWeight);
+                const _infoRecText = (typeof lmInfo.recommended_weight_text === "string" && lmInfo.recommended_weight_text.trim())
+                    ? lmInfo.recommended_weight_text.trim()
+                    : ((typeof lora?.recommendedWeightText === "string" && lora.recommendedWeightText.trim()) ? lora.recommendedWeightText.trim() : "");
                 const _hasInfoRec = Number.isFinite(_infoRecW) && _infoRecW > 0 && _infoRecW <= 1;
-                const recSpan = document.createElement("span");
-                recSpan.textContent = `推荐权重: ${_hasInfoRec ? "荐 " + _infoRecW.toFixed(2) : "—"}`;
-                recSpan.style.color = _hasInfoRec ? "#6ee7b7" : "#a1a1aa";
-                recSpan.title = _hasInfoRec
-                    ? `作者推荐权重 ${_infoRecW.toFixed(2)}（${lmInfo.recommended_weight_source || lora?.recommendedWeightSource || "作者推荐"}）`
-                    : "未找到作者推荐权重";
                 const dirSpan = document.createElement("span");
                 dirSpan.textContent = `📂 位置: ${dirPath || "根目录"} (点击打开目录)`;
                 dirSpan.style.cssText = "color:#818cf8;cursor:pointer;";
@@ -6157,15 +6872,39 @@ app.registerExtension({
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ lora_name: loraName }),
-                    }).catch((e) => console.warn("[MA Loader] 打开文件夹失败:", e));
+                    }).catch((e) => console.warn("[MagicPowerLora] 打开文件夹失败:", e));
                 };
-                metaInfoLine.append(fileSpan, baseModelSpan, recSpan, dirSpan);
+                metaInfoLine.append(fileSpan, baseModelSpan, dirSpan);
                 topActions.appendChild(metaInfoLine);
                 infoRight.appendChild(topActions);
 
+                const fieldsGrid = document.createElement("div");
+                fieldsGrid.style.cssText = "display:flex;align-items:center;gap:10px;flex-wrap:wrap;";
+
+                const recRow = document.createElement("div");
+                recRow.style.cssText = "display:flex;align-items:center;gap:6px;flex:0 1 255px;min-width:210px;";
+                const recLabel = document.createElement("span");
+                recLabel.textContent = "推荐权重:";
+                recLabel.style.cssText = "color:#a1a1aa;font-size:12px;white-space:nowrap;";
+                const recInput = document.createElement("input");
+                recInput.type = "text";
+                recInput.className = "ma-input";
+                recInput.value = _infoRecText || (_hasInfoRec ? _infoRecW.toFixed(2) : "");
+                recInput.placeholder = "0.70 或 0.5~1.5 / -4~4";
+                recInput.title = _infoRecText
+                    ? `作者推荐权重范围 ${_infoRecText}（${lmInfo.recommended_weight_source || lora?.recommendedWeightSource || "作者推荐"}），可手动修改；留空则下次爬取重新解析`
+                    : (_hasInfoRec
+                        ? `作者推荐权重 ${_infoRecW.toFixed(2)}（${lmInfo.recommended_weight_source || lora?.recommendedWeightSource || "作者推荐"}），可手动修改；留空则下次爬取重新解析`
+                        : "未找到作者推荐权重，可手动填写单值（如 0.70）或范围（如 0.5~1.5、-4~4）");
+                recInput.style.cssText = "flex:1;min-width:120px;padding:5px 9px;font-size:12px;font-family:Consolas,monospace;";
+                recInput.addEventListener("keydown", (e) => e.stopPropagation());
+                recInput.addEventListener("pointerdown", (e) => e.stopPropagation());
+                let _prevRecRaw = recInput.value;
+                recRow.append(recLabel, recInput);
+
                 const prevNote = String(lora.note || "");
                 const noteRow = document.createElement("div");
-                noteRow.style.cssText = "display:flex;align-items:center;gap:8px;";
+                noteRow.style.cssText = "display:flex;align-items:center;gap:6px;flex:1 1 220px;min-width:180px;";
                 const noteLabel = document.createElement("span");
                 noteLabel.textContent = "附加备注:";
                 noteLabel.style.cssText = "color:#a1a1aa;font-size:12px;white-space:nowrap;";
@@ -6178,7 +6917,9 @@ app.registerExtension({
                 noteInput.addEventListener("keydown", (e) => e.stopPropagation());
                 noteInput.addEventListener("pointerdown", (e) => e.stopPropagation());
                 noteRow.append(noteLabel, noteInput);
-                infoRight.appendChild(noteRow);
+
+                fieldsGrid.append(recRow, noteRow);
+                infoRight.appendChild(fieldsGrid);
                 infoSection.append(previewWrap, infoRight);
                 
                 // Tab容器
@@ -6448,6 +7189,39 @@ app.registerExtension({
                         
                         const allOk = results.every(r => r && r.status === "success");
                         if (allOk) {
+                            const recRaw = recInput.value.trim();
+                            let _recApplied = null;
+                            if (recRaw !== String(_prevRecRaw || "").trim()) {
+                                const parsed = mplParseWeightText(recRaw);
+                                if (!parsed.ok) {
+                                    void mplAlert("推荐权重格式不对：单值写 0.70；范围写 0.5~1.5 或 -4~4");
+                                    return;
+                                }
+                                _prevRecRaw = parsed.text || (parsed.weight !== null ? parsed.weight.toFixed(2) : "");
+                                _recApplied = { weight: parsed.weight, text: parsed.text, source: recRaw ? "手动" : "" };
+                                mplApplyRecommendedWeightEverywhere(loraName, _recApplied);
+                                const recHttp = await api.fetchApi('/ma/lora/set_recommended_weight', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ lora_name: loraName, text: recRaw })
+                                }).catch(() => null);
+                                let recResp = null;
+                                if (recHttp && recHttp.ok) {
+                                    try { recResp = await recHttp.json(); } catch (_) { recResp = null; }
+                                }
+                                if (!recResp || recResp.status !== "success") {
+                                    const why = (recResp && recResp.message) || (recHttp ? `HTTP ${recHttp.status}` : "请求失败");
+                                    console.warn("[MagicPowerLora] 推荐权重未写入 sidecar:", why);
+                                    void mplAlert("推荐权重已在界面生效，但未写入 sidecar：" + why + "\n（更新后端后需重启 ComfyUI 再保存一次）");
+                                } else {
+                                    _recApplied = {
+                                        weight: typeof recResp.recommended_weight === "number" ? recResp.recommended_weight : null,
+                                        text: recResp.recommended_weight_text || "",
+                                        source: recResp.recommended_weight_source || (recRaw ? "手动" : ""),
+                                    };
+                                    mplApplyRecommendedWeightEverywhere(loraName, _recApplied);
+                                }
+                            }
                             const targetText = targets.length === 2 ? "magicloradate 和 同层级" : (targets[0] === "magicloradate" ? "magicloradate子目录" : "同层级");
                             void mplAlert(`LoRA '${loraName.split(/[/\\]/).pop()}' 的内容已保存到 ${targetText}！`);
                             
@@ -6455,10 +7229,20 @@ app.registerExtension({
                             lora.tags = txtArea.value;
                             lora.jsonInfo = jsonArea.value;
                             lora.logInfo = logArea.value;
+                            mplApplyTriggerWordsEverywhere(loraName, txtArea.value);
                             const nextNote = noteInput.value;
                             if (nextNote !== prevNote) {
                                 lora.note = nextNote;
                                 void mplSetNote(loraName, nextNote, prevNote);
+                                mplApplyNoteEverywhere(loraName, nextNote);
+                            }
+                            if (_recApplied) {
+                                if (_recApplied.weight !== null) {
+                                    lora.recommendedWeight = _recApplied.weight;
+                                    lora.recommendedWeightSource = _recApplied.source || "手动";
+                                } else delete lora.recommendedWeight;
+                                if (_recApplied.text) lora.recommendedWeightText = _recApplied.text;
+                                else delete lora.recommendedWeightText;
                             }
                             
                             if (filePath && (fIdx === -1 || !this.loraData.loras.find(l => l.name === filePath))) {
@@ -6502,6 +7286,13 @@ app.registerExtension({
                 buttonContainer.appendChild(cancelBtn);
                 buttonContainer.appendChild(fetchBtn);
                 buttonContainer.appendChild(saveBtn);
+
+                // 编辑弹窗支持标题栏与空白区自由拖拽且夹紧不出屏（封面预览区标记 nodrag 保留点击/拖图）
+                previewWrap.setAttribute("data-mpl-nodrag", "1");
+                header.style.cursor = "move";
+                const releaseEditDrag = mplAttachDialogDrag(dialog, [header, dialog], { cursor: false });
+                const origCancelClick = cancelBtn.onclick;
+                cancelBtn.onclick = () => { try { releaseEditDrag(); } catch (_) {} origCancelClick(); };
                 
                 const stopProp = (e) => { e.stopPropagation(); };
                 dialog.addEventListener("pointerdown", stopProp);
@@ -6631,7 +7422,9 @@ app.registerExtension({
                             const data = (rj && rj.data) || {};
                             const v = typeof data.triggerWords === "string" ? data.triggerWords.trim() : "";
                             const rw = Number(data.recommendedWeight);
-                            const hasRec = Number.isFinite(rw) && rw > 0;
+                            const rtxt = (typeof data.recommendedWeightText === "string" && data.recommendedWeightText.trim())
+                                ? data.recommendedWeightText.trim() : "";
+                            const hasRec = (Number.isFinite(rw) && rw > 0) || !!rtxt;
                             if (v || hasRec) mplApplyMetadataData(this, f, data);
                             if (v) tagCount++;
                             if (hasRec) recCount++;
@@ -6751,7 +7544,8 @@ app.registerExtension({
                         bar.style.width = Math.round(completed / Math.max(1, total) * 100) + "%";
                         if (result) {
                             const w = String(result.data?.triggerWords || "").trim();
-                            const hasRec = typeof result.data?.recommendedWeight === "number" && result.data.recommendedWeight > 0;
+                            const hasRecText = typeof result.data?.recommendedWeightText === "string" && result.data.recommendedWeightText.trim() !== "";
+                            const hasRec = (typeof result.data?.recommendedWeight === "number" && result.data.recommendedWeight > 0) || hasRecText;
                             if (w || hasRec) {
                                 if (w) filled++;
                                 if (hasRec) recFilled++;
@@ -6917,10 +7711,15 @@ app.registerExtension({
                 const library = el("div", "", "mpl-metadata-library", workspace);
                 const sharedWarning = el("div", "", "mpl-metadata-warning", library);
                 const selectionRow = el("div", "", "mpl-metadata-selection", library);
-                const selectVisibleBtn = el("button", "选择当前可见项", "", selectionRow);
-                const clearSelectionBtn = el("button", "清空选择", "", selectionRow);
+                const selectVisibleBtn = el("button", "全选", "", selectionRow);
+                const invertBtn = el("button", "反选", "", selectionRow);
+                const needOnlyBtn = el("button", "只选待补", "", selectionRow);
+                const clearSelectionBtn = el("button", "清空", "", selectionRow);
                 const refreshInventoryBtn = el("button", "刷新列表", "mpl-metadata-refresh", searchRow);
-                [selectVisibleBtn, clearSelectionBtn, refreshInventoryBtn].forEach(button => { button.type = "button"; });
+                [selectVisibleBtn, invertBtn, needOnlyBtn, clearSelectionBtn, refreshInventoryBtn].forEach(button => { button.type = "button"; });
+                selectVisibleBtn.title = "勾选当前范围与筛选结果里的全部 LoRA（含「权重待补」项，开始后会重新爬取推荐权重）";
+                invertBtn.title = "当前可见项取反：已勾选的取消，未勾选的勾上";
+                needOnlyBtn.title = "只勾选真正缺信息的；已有完整信息、仅推荐权重待补的不勾（避免重复下载）";
                 const preflightRow = el("div", "", "mpl-metadata-counts", selectionRow);
                 const preflightCounters = {};
                 for (const [key, label] of [["scoped", "当前范围"], ["selected", "已勾选"], ["need", "将处理"], ["notFound", "未找到来源"], ["complete", "无需获取"], ["issues", "本地异常"]]) {
@@ -6998,7 +7797,7 @@ app.registerExtension({
                 };
                 const updateControls = () => {
                     const busy = state.running || loadingFiles;
-                    for (const control of [scopeSelect, pathSelect, modeSelect, directorySelect, recursiveCheckbox, search, statusSelect, selectVisibleBtn, clearSelectionBtn, refreshInventoryBtn]) control.disabled = busy;
+                    for (const control of [scopeSelect, pathSelect, modeSelect, directorySelect, recursiveCheckbox, search, statusSelect, selectVisibleBtn, invertBtn, needOnlyBtn, clearSelectionBtn, refreshInventoryBtn]) control.disabled = busy;
                     Object.values(checkboxes).forEach(checkbox => { checkbox.disabled = busy; });
                     inventoryCheckboxes.forEach(checkbox => { checkbox.disabled = busy; });
                     const preflight = mplMetadataPreflight(visibleNames, selected, readSettings(), metadata, fieldStates);
@@ -7013,11 +7812,18 @@ app.registerExtension({
                     phase.title = phase.textContent;
                     for (const key of Object.keys(preflightCounters)) preflightCounters[key].textContent = loadingFiles ? "…" : String(preflight[key]);
                 };
+                const isRecOnlyPending = (name) => {
+                    const key = mplMetadataNameKey(name);
+                    const md = metadata[key];
+                    if (!md?.lm || md?.recommended_weight_available !== true) return false;
+                    return mplMetadataRequestedTypes(name, readSettings(), metadata, fieldStates).length === 0;
+                };
                 const autoSelectPending = () => {
                     selected.clear();
                     for (const name of scopeNames()) {
                         const key = mplMetadataNameKey(name);
                         if (!mplMetadataNeeds(name, readSettings(), metadata, fieldStates)) continue;
+                        if (!isLocalAction() && isRecOnlyPending(name)) continue;
                         if (!isLocalAction() && (sharedInfo[key] || []).some(sharedName => selected.has(mplMetadataNameKey(sharedName)))) continue;
                         selected.add(key);
                     }
@@ -7049,8 +7855,15 @@ app.registerExtension({
                         const nameCell = el("td", "", "mpl-metadata-file", row);
                         nameCell.title = name;
                         const parts = mplMetadataNameKey(name).split("/");
-                        const fileName = el("div", "", "mpl-metadata-file-name", nameCell);
+                        const fileNameRow = el("div", "", "", nameCell);
+                        fileNameRow.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;";
+                        const fileName = el("div", "", "mpl-metadata-file-name", fileNameRow);
+                        fileName.style.cssText = "flex:1 1 auto;min-width:0;";
                         fileName.textContent = parts.pop();
+                        if (metadata[key]?.lm && metadata[key]?.recommended_weight_available === true) {
+                            const recTag = el("span", "权重待补", "mpl-metadata-recbadge", fileNameRow);
+                            recTag.title = "信息已在，但作者推荐强度尚未按新版口径核对：勾上它再点「开始下载」会重新爬一次（只为补推荐权重）。不想重爬就别勾，或用「更新已有信息」模式自行控制。";
+                        }
                         const filePath = el("div", "", "mpl-metadata-file-path", nameCell);
                         filePath.textContent = parts.join("/") || mplT("根目录");
                         if (sharedInfo[key]?.length) filePath.title = `${mplT("共享信息文件：")}${sharedInfo[key].join(", ")}`;
@@ -7130,7 +7943,36 @@ app.registerExtension({
                 };
                 selectVisibleBtn.onclick = () => {
                     selectionTouched = true;
-                    visibleNames.forEach(name => selected.add(mplMetadataNameKey(name)));
+                    let recPending = 0;
+                    visibleNames.forEach(name => {
+                        const key = mplMetadataNameKey(name);
+                        if (metadata[key]?.lm && metadata[key]?.recommended_weight_available === true) recPending++;
+                        selected.add(key);
+                    });
+                    phase.textContent = `已全选 ${visibleNames.length} 个` + (recPending ? `；其中 ${recPending} 个仅权重待补，开始后会重爬推荐权重` : "");
+                    renderInventory();
+                };
+                invertBtn.onclick = () => {
+                    selectionTouched = true;
+                    visibleNames.forEach(name => {
+                        const key = mplMetadataNameKey(name);
+                        if (selected.has(key)) selected.delete(key); else selected.add(key);
+                    });
+                    phase.textContent = `已反选 ${visibleNames.length} 个`;
+                    renderInventory();
+                };
+                needOnlyBtn.onclick = () => {
+                    selectionTouched = true;
+                    let n = 0;
+                    selected.clear();
+                    visibleNames.forEach(name => {
+                        const key = mplMetadataNameKey(name);
+                        if (!mplMetadataNeeds(name, readSettings(), metadata, fieldStates)) return;
+                        if (isRecOnlyPending(name)) return;
+                        selected.add(key);
+                        n++;
+                    });
+                    phase.textContent = `已选中 ${n} 个待补项（已跳过仅权重待补）`;
                     renderInventory();
                 };
                 clearSelectionBtn.onclick = () => {
@@ -7221,10 +8063,13 @@ app.registerExtension({
                     const message = el("div", "", "mpl-metadata-result-message", row);
                     message.textContent = result.message || "";
                     const recW = result.data?.recommendedWeight;
-                    if (typeof recW === "number" && recW > 0) {
+                    const recText = (typeof result.data?.recommendedWeightText === "string" && result.data.recommendedWeightText.trim())
+                        ? result.data.recommendedWeightText.trim() : "";
+                    if ((typeof recW === "number" && recW > 0) || recText) {
                         const recLine = el("div", "", "mpl-metadata-result-message", row);
                         recLine.style.color = "#34d399";
-                        recLine.textContent = `作者推荐权重 ${recW.toFixed(2)}${result.data?.recommendedWeightSource ? "（" + result.data.recommendedWeightSource + "）" : ""}，已保存到信息管理`;
+                        const shown = recText || recW.toFixed(2);
+                        recLine.textContent = `作者推荐权重 ${shown}${result.data?.recommendedWeightSource ? "（" + result.data.recommendedWeightSource + "）" : ""}，已保存到信息管理`;
                     } else if (result.data?.recommendedWeightSkipped === true) {
                         const recLine = el("div", "", "mpl-metadata-result-message", row);
                         recLine.style.color = "#71717a";
@@ -7346,11 +8191,12 @@ app.registerExtension({
                             progressCount.textContent = `${completed} / ${total}`;
                             if (result) {
                                 mplMergeMetadataFieldStates(result.name, result, metadata, fieldStates, result.requested_types);
+                                const hasRecText = typeof result.data?.recommendedWeightText === "string" && result.data.recommendedWeightText.trim() !== "";
                                 const hasRecW = result.data && typeof result.data.recommendedWeight === "number" && result.data.recommendedWeight > 0;
                                 const noopSkipped = result.status === "skipped" && !result.saved?.length
-                                    && !(result.data && result.data.triggerWords) && !hasRecW;
+                                    && !(result.data && result.data.triggerWords) && !hasRecW && !hasRecText;
                                 if (!noopSkipped) updateResults(result);
-                                if (result.saved?.length || (result.data && result.data.triggerWords) || hasRecW) {
+                                if (result.saved?.length || (result.data && result.data.triggerWords) || hasRecW || hasRecText) {
                                     changedNames.add(result.name);
                                     for (const target of referencesByName.get(mplMetadataNameKey(result.name)) || []) {
                                         mplApplyMetadataData(target, result.name, result.data);
@@ -7727,7 +8573,15 @@ app.registerExtension({
                                 }
                             }
                             const rw = Number(result.data?.recommendedWeight);
-                            if (Number.isFinite(rw) && rw > 0) mplApplyMetadataData(this, lora.name, result.data);
+                            const rtxt = (typeof result.data?.recommendedWeightText === "string" && result.data.recommendedWeightText.trim())
+                                ? result.data.recommendedWeightText.trim() : "";
+                            if ((Number.isFinite(rw) && rw > 0) || rtxt) {
+                                mplApplyRecommendedWeightEverywhere(lora.name, {
+                                    weight: (Number.isFinite(rw) && rw > 0) ? rw : null,
+                                    text: rtxt,
+                                    source: result.data?.recommendedWeightSource || "",
+                                });
+                            }
                             
                             // 刷新全局图片列表缓存（类似参考代码的loadImageList）
                             await loadLoraImageList();
@@ -8206,19 +9060,16 @@ app.registerExtension({
                 noteInput.className = "mpl-note-input";
                 noteInput.value = lora.note || "";
                 noteInput.placeholder = "备注...";
-                noteInput.onchange = () => {
+                const commitNote = () => {
                     const previous = lora.note || "";
+                    if (previous === noteInput.value) return;
                     lora.note = noteInput.value;
                     void mplSetNote(lora.name, lora.note, previous);
+                    mplApplyNoteEverywhere(lora.name, lora.note);
                     this.updateWidget();
                 };
-                noteInput.onblur = () => {
-                    if (lora.note === noteInput.value) return;
-                    const previous = lora.note || "";
-                    lora.note = noteInput.value;
-                    void mplSetNote(lora.name, lora.note, previous);
-                    this.updateWidget();
-                };
+                noteInput.onchange = commitNote;
+                noteInput.onblur = commitNote;
                 noteInput.addEventListener("keydown", (e)=>e.stopPropagation());
                 noteInput.addEventListener("pointerdown", (e)=>e.stopPropagation());
                 noteInput.addEventListener("mousedown", (e)=>e.stopPropagation());
@@ -8427,36 +9278,37 @@ app.registerExtension({
                         }
                     };
 
-                    const valueToPercent = (v) => {
-                        const range = sliderMax - sliderMin;
-                        if (range === 0) return 50;
-                        return ((v - sliderMin) / range) * 100;
-                    };
                     const percentToValue = (pct) => {
                         const range = sliderMax - sliderMin;
                         return sliderMin + (pct / 100) * range;
                     };
 
+                    const TRACK_PAD = 7;
+                    const posCss = (p) => "calc(" + TRACK_PAD + "px + (100% - " + (TRACK_PAD * 2) + "px) * " + (p / 100) + ")";
+                    const lenCss = (p) => "calc((100% - " + (TRACK_PAD * 2) + "px) * " + (p / 100) + ")";
+
                     const updateSliderUI = () => {
-                        const pct = Math.max(0, Math.min(100, valueToPercent(lora.weight)));
-                        sThumb.style.left = pct + "%";
-                        if (lora.weight >= 0) {
-                            fill.style.left = "50%";
-                            fill.style.width = (pct - 50) + "%";
-                            fill.style.background = "linear-gradient(90deg,#6366f1,#818cf8)";
-                        } else {
-                            fill.style.left = pct + "%";
-                            fill.style.width = (50 - pct) + "%";
-                            fill.style.background = "linear-gradient(90deg,#fca5a5,#ef4444)";
-                        }
+                        const geo = mplSliderFillGeo(lora.weight, sliderMin, sliderMax);
+                        sThumb.style.left = posCss(geo.pct);
+                        zeroLine.style.left = posCss(geo.zeroPct);
+                        zeroLine.style.display = (geo.zeroPct > 0.01 && geo.zeroPct < 99.99) ? "" : "none";
+                        fill.style.left = posCss(geo.leftPct);
+                        fill.style.width = lenCss(geo.widthPct);
+                        fill.style.background = geo.positive
+                            ? "linear-gradient(90deg,#6366f1,#818cf8)"
+                            : "linear-gradient(90deg,#fca5a5,#ef4444)";
                         valueDisplay.textContent = lora.weight.toFixed(2);
                     };
 
                     let isDragging = false;
+                    const pctFromEvent = (e) => {
+                        const rect = track.getBoundingClientRect();
+                        const inner = Math.max(1, rect.width - TRACK_PAD * 2);
+                        return Math.max(0, Math.min(100, ((e.clientX - rect.left - TRACK_PAD) / inner) * 100));
+                    };
                     const onPointerMove = (e) => {
                         if (!isDragging) return;
-                        const rect = track.getBoundingClientRect();
-                        const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+                        const pct = pctFromEvent(e);
                         let newVal = percentToValue(pct);
                         if (snapToZero && Math.abs(newVal) < 0.02) newVal = 0;
                         newVal = Math.round(newVal / sliderStep) * sliderStep;
@@ -8471,8 +9323,7 @@ app.registerExtension({
                     track.addEventListener("pointerdown", (e) => {
                         e.stopPropagation();
                         isDragging = true;
-                        const rect = track.getBoundingClientRect();
-                        const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+                        const pct = pctFromEvent(e);
                         let newVal = percentToValue(pct);
                         if (snapToZero && Math.abs(newVal) < 0.02) newVal = 0;
                         newVal = Math.round(newVal / sliderStep) * sliderStep;
@@ -8592,23 +9443,53 @@ app.registerExtension({
                     clipBadge.addEventListener("dragstart", preventDrag);
                 }
 
-                // 紧凑作者推荐权重标签：仅在存在推荐值且未隐藏时显示，不占用空位
+                // 推荐权重列（支持单值与滑块范围，超出滑条上下限时琥珀提醒）
                 if (!(this.layoutSettings && this.layoutSettings.hideRecWeight)) {
+                    const _recText = (typeof lora.recommendedWeightText === "string" && lora.recommendedWeightText.trim())
+                        ? lora.recommendedWeightText.trim() : "";
                     const _recW = Number(lora.recommendedWeight);
-                    if (Number.isFinite(_recW) && _recW > 0 && _recW <= 1) {
+                    const _hasRec = Number.isFinite(_recW) && _recW > 0 && _recW <= 1;
+                    if (_hasRec || _recText) {
                         recBadge = document.createElement("div");
-                        const _same = Math.abs(mplLoraWeight(lora) - _recW) < 0.005;
-                        recBadge.className = "mpl-lora-rec-weight" + (_same ? " is-applied" : "");
-                        recBadge.textContent = "荐 " + _recW.toFixed(2);
+                        recBadge.className = "mpl-lora-rec-weight";
+                        const recPill = document.createElement("div");
+                        recPill.className = "mpl-rec-pill";
+                        recBadge.appendChild(recPill);
+                        const _same = _hasRec && Math.abs(mplLoraWeight(lora) - _recW) < 0.005;
+                        recPill.textContent = "荐 " + (_recText || _recW.toFixed(2));
                         const _src = lora.recommendedWeightSource || "作者推荐";
-                        recBadge.title = "作者推荐权重 " + _recW.toFixed(2) + "（" + _src + "）\n单击套用到模型权重" + (_same ? "\n（当前已是推荐值）" : "");
-                        recBadge.onclick = (e) => {
-                            e.stopPropagation();
-                            lora.weight = _recW;
-                            mplSyncClipWeight(lora);
-                            this.renderEmbeddedList();
-                            this.updateWidget();
-                        };
+                        const _ls = this.layoutSettings || {};
+                        const _sMin = Number(_ls.sliderMin), _sMax = Number(_ls.sliderMax);
+                        const _rangeNums = _recText
+                            ? _recText.split("~").map(x => Number(x)).filter(x => Number.isFinite(x))
+                            : [_recW];
+                        const _outOfBounds = _ls.weightStyle === "slider" && _rangeNums.length
+                            && _rangeNums.some(x => (Number.isFinite(_sMax) && x > _sMax + 1e-9) || (Number.isFinite(_sMin) && x < _sMin - 1e-9));
+                        const _applyable = _hasRec || (() => {
+                            const lo = Number(_recText.split("~")[0]);
+                            return Number.isFinite(lo) && lo > 0 && lo <= 1;
+                        })();
+                        recPill.title = (_recText
+                            ? "作者推荐权重范围 " + _recText + "（" + _src + "）"
+                            : "作者推荐权重 " + _recW.toFixed(2) + "（" + _src + "）")
+                            + (_outOfBounds ? "\n⚠ 推荐值超出当前滑条上下限 [" + (Number.isFinite(_sMin) ? _sMin : "?") + ", " + (Number.isFinite(_sMax) ? _sMax : "?") + "]，可在 设置 → 布局样式 中调整滑条范围" : "")
+                            + (_applyable ? "\n单击套用到模型权重" + (_same ? "\n（当前已是推荐值）" : "") : "\n（范围滑块：请按描述在区间内手动调整）");
+                        recPill.style.cssText = (_outOfBounds
+                            ? "border:1px solid rgba(245,158,11,0.55);background:linear-gradient(180deg,rgba(245,158,11,0.22),rgba(180,83,9,0.16));color:#fcd34d;"
+                            : (_same
+                                ? "border:1px solid rgba(16,185,129,0.28);background:linear-gradient(180deg,rgba(16,185,129,0.16),rgba(16,185,129,0.08));color:#86efac;"
+                                : "border:1px solid rgba(16,185,129,0.42);background:linear-gradient(180deg,rgba(16,185,129,0.18),rgba(16,185,129,0.10));color:#6ee7b7;"))
+                            + (_applyable ? "cursor:pointer;" : "cursor:help;");
+                        const _applyW = _applyable ? (_hasRec ? _recW : Number(_recText.split("~")[0])) : null;
+                        if (_applyW !== null) {
+                            recPill.onclick = (e) => {
+                                e.stopPropagation();
+                                lora.weight = _applyW;
+                                mplSyncClipWeight(lora);
+                                this.renderEmbeddedList();
+                                this.updateWidget();
+                            };
+                        }
                         recBadge.addEventListener("pointerdown", e => e.stopPropagation());
                         recBadge.addEventListener("mousedown", e => e.stopPropagation());
                         recBadge.addEventListener("dragstart", preventDrag);
@@ -10585,6 +11466,7 @@ app.registerExtension({
                 delete lora.triggerDisabled;
                 delete lora.recommendedWeight;
                 delete lora.recommendedWeightSource;
+                delete lora.recommendedWeightText;
                 lora.note = "";
                 mplDecorateNewLora(lora);
                 if (!String(lora.tags || "").trim() || lora.recommendedWeight === undefined) {
@@ -12844,10 +13726,38 @@ if (typeof document !== "undefined" && !window.__MPL_GUARD_POINTER_BOUND__) {
         _mplLastGuard = now;
         setTimeout(() => {
             try {
-                (app?.graph?._nodes || []).forEach(n => {
+                (app?.graph?.nodes ?? app?.graph?._nodes ?? []).forEach(n => {
                     if (n && typeof n._mplGuardLayout === "function") n._mplGuardLayout();
                 });
             } catch (e) {}
         }, 30);
     }, true);
+}
+
+// ===== 画布缩放到 22% 以下时自动隐藏 LoRA 节点 DOM 面板（减少大图缩放布局与光栅化开销） =====
+if (typeof document !== "undefined" && !window.__MPL_ZOOM_HIDE__) {
+    window.__MPL_ZOOM_HIDE__ = true;
+    const MPL_ZOOM_HIDE_LIMIT = 0.22;
+    let mplZoomHideState = null;
+    const MPL_ZOOM_HIDE_CSS = `html.mpl-zoom-hidden .mpl-embedded-container { display: none !important; }`;
+    const mplZoomHideApply = () => {
+        let scale = 1;
+        try { scale = app?.canvas?.ds?.scale ?? 1; } catch (e) {}
+        const want = scale < MPL_ZOOM_HIDE_LIMIT;
+        if (want === mplZoomHideState) return;
+        mplZoomHideState = want;
+        try { document.documentElement.classList.toggle("mpl-zoom-hidden", want); } catch (e) {}
+    };
+    const mplZoomHideBoot = () => {
+        if (!document.getElementById("mpl-zoom-hide-styles")) {
+            const s = document.createElement("style");
+            s.id = "mpl-zoom-hide-styles";
+            s.textContent = MPL_ZOOM_HIDE_CSS;
+            (document.head || document.documentElement).appendChild(s);
+        }
+        mplZoomHideApply();
+        setInterval(mplZoomHideApply, 250);
+    };
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mplZoomHideBoot, { once: true });
+    else mplZoomHideBoot();
 }

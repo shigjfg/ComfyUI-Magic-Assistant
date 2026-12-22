@@ -16,7 +16,36 @@
 
 ## 📝 Version Update Introduction / 版本更新介绍
 
-> Latest Update / 最新更新：**2026-12-06**
+> Latest Update / 最新更新：**2026-12-22**
+>
+> **V1.5.2 版本介绍 / Version Introduction** 2026-12-22
+>
+> 🙏 **特别鸣谢 / Special Thanks**: 本版本继续同步整合了 [shengdaklp99/ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader)（1.0.21 ~ 1.0.31）针对强力 LoRA 加载器本体的多项增强与安全加固（路径重匹配、推荐权重范围解析与手动编辑、跨节点同步、滑块零点修正、信息管理四按钮、低缩放隐藏与后端安全校验等），感谢原作者的持续贡献！
+> 🙏 **Special Thanks**: This release continues to integrate the LoRA-loader enhancements and security hardening from [shengdaklp99/ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader) (1.0.21–1.0.31), including path relinking, v2 recommended weight ranges & manual editing, cross-node sync, slider zero-point accuracy, batch selection controls, low-zoom hiding, and backend security guards. Many thanks to the author for these ongoing contributions!
+>
+> 1. **🧲 重磅升级**: Magic Power LoRA Loader - 路径重匹配、推荐权重范围/手动编辑与全画布同步
+>    * **路径重匹配磁铁按钮**: 顶部多选栏新增磁铁按钮，一键重扫本地 LoRA 并修复移动或重命名子目录后的失效路径；采用保守同名匹配规则，本地存在多个同名文件时弹出暗黑页内重名选择窗（不盲猜、不使用原生 `prompt`），完成后在右侧展开自动收起提示气泡
+>    * **推荐权重 v2 范围解析、手动编辑与跨节点同步**: 升级推荐权重解析至 v2 口径，同时支持单值（如 `0.70`）与滑块范围（如 `0.5~1.5`、`-4~4`），减少描述误匹配；「编辑 LoRA」弹窗改为可拖拽且视口钳位，打开时拉取最新信息，支持直接手动填写或清空推荐权重并实时同步全画布及跨工作流所有同文件 LoRA；行内推荐药丸（82px 固定列）新增绿色 / 已应用 / 超出当前滑条上下限琥珀警告三态
+>    * **触发词/备注跨节点同步（含显式清空）**: 修改或清空备注与触发词时同步记录 `notes_set` / `trigger_words_set` 状态标记，自动同步到画布中其它使用同一 LoRA 的节点与旧工作流，避免清空后重载又被旧值复活
+>    * **滑块零点修正、渲染容错与元数据兼容**: 重写滑块填充零点几何算法并增加 7px 轨道留白，非对称或纯正/纯负范围下零点与填充精准对齐；每行列表渲染包裹 `try/catch` 异常降级兜底，单行出错不影响其它行；解析出图/工作流脏 JSON 时自动容忍裸 `NaN` / `Infinity` / `undefined`，并新增 `clipStrength` / `clip_strength` / `clip_weight` 导入兼容
+>    * **信息管理四按钮与低缩放隐藏**: 批量信息管理弹窗新增「权重待补」徽章与「全选 / 反选 / 只选待补 / 清空」四个批量选择按钮（「只选待补」自动跳过仅推荐权重待补的条目，避免重复爬取）；画布缩放 `< 22%` 时自动隐藏内嵌 DOM 面板，进一步减轻大工作流缩放负担
+>    * **Path Relink Magnet Button**: Added a magnet button in the top multi-select bar to rescan local LoRAs and repair moved paths using conservative filename matching; when multiple local files share a filename, a dark in-page collision picker lets you choose explicitly without guessing, followed by an auto-dismissing result bubble
+>    * **v2 Recommended Weight Ranges, Manual Editing & Cross-Node Sync**: Upgraded recommended weight parsing to v2 supporting both single values (`0.70`) and slider ranges (`0.5~1.5`, `-4~4`) with fewer false positives; the Edit LoRA modal is now draggable/viewport-clamped, fetches fresh metadata on open, and lets you manually edit or clear recommended weights with instant canvas-wide & cross-workflow sync; the 82px inline pill adds an amber out-of-range warning state when the recommended range exceeds the active slider bounds
+>    * **Cross-Node Trigger & Note Sync (with Explicit Clear)**: Persists `notes_set` and `trigger_words_set` flags so editing or explicitly clearing notes/trigger words propagates cleanly across all nodes and saved workflows sharing the same LoRA
+>    * **True Slider Zero-Point, Render Fallback & Dirty JSON Tolerance**: Fixed asymmetric/positive-only/negative-only slider zero-point alignment with 7px track padding; added per-row `try/catch` fallback cards, loose JSON recovery for bare `NaN`/`Infinity`/`undefined` in workflow metadata, and `clipStrength`/`clip_strength`/`clip_weight` import support
+>    * **4-Button Batch Selection & Low-Zoom DOM Hiding**: Added a **Weight Pending** badge and **Select All / Invert / Pending Only / Clear** controls to the batch metadata dialog (**Pending Only** skips weight-only-pending rows); automatically hides embedded DOM panels below `22%` canvas zoom for smoother large-graph zooming
+>
+> 2. **🔒 安全加固与回收站保护**: Magic Power LoRA Loader - 后端接口安全校验与安全删除
+>    * **写/删类路由安全闸门**: 所有写/删类 `/ma/...` 路由统一接入同源校验（拒绝跨站请求返回 403）与 `Content-Type` 白名单（返回 415）；预览图下载限制仅允许 Civitai 官方 HTTPS 域名（防 SSRF）；sidecar 预览图路径在触碰文件系统前先拦截 UNC 网络路径（`\\host`、`//host`）、盘符、绝对路径与 `..` 路径穿越；预设名与 LoRA 关联文件保存增加严格文件名与后缀白名单校验
+>    * **删除优先送入回收站**: 删除 LoRA 文件与预设时优先通过 `send2trash` 移入系统回收站（不可用时安全回退 `os.remove`），防止误删难以恢复
+>    * **Backend Security Guards**: Protected all write/delete `/ma/...` endpoints with same-origin checks (403) and Content-Type allowlists (415), restricted preview downloads to official Civitai HTTPS domains (SSRF defense), enforced relative-only sidecar preview paths before filesystem access (blocking UNC/absolute/traversal paths), and tightened preset/LoRA filename validation
+>    * **Recycle Bin on Delete**: Deleting LoRA files or presets now prefers `send2trash` to move files to the system Recycle Bin / Trash, falling back to `os.remove` only if unavailable
+>
+> 3. **🧩 全节点兼容与功能增强**: ComfyUI Frontend 1.61+ / Nodes 2.0 适配 & AI 提示词替换外接端口
+>    * **ComfyUI 1.61+ Bypass 透传修复与 Graph API 适配**: 新增 `web/magic_socketless_compat.js`，并在全系列节点（提示词框、AI 提示词替换、强力 LoRA、Photopea、万能多框开关、逻辑计算、图像缩放、分辨率输出、SDNQ/Klein 加载器）的控件参数上补齐 `socketless` 声明，修复 ComfyUI 1.61+ 下节点设为 Bypass（忽略）时未连线的必填控件截断可选输入口透传的问题；同步适配新版 Graph API（`graph.nodes` / `graph.groups` / `isInputConnected` / `isOutputConnected` / `getInputLink`），并修复 `MagicPhotopeaNode.IS_CHANGED` 在图片文件缺失时的容错处理
+>    * **AI 提示词替换新增 `replace_tag_in` 外接端口**: `Magic Multi-Function AI Prompt Replace` 新增可选 `replace_tag_in`（`STRING`）外接输入端口，支持由上游节点动态传入新内容/替换指令，同时保持旧工作流槽位兼容
+>    * **ComfyUI 1.61+ / Nodes 2.0 Compatibility & Bypass Fix**: Added `web/magic_socketless_compat.js` and marked widget-only inputs `socketless: True` across the Magic node suite so Bypass pass-through no longer drops wired optional sockets in ComfyUI Frontend 1.61+; migrated frontend scripts to the modern Graph API (`graph.nodes`, `graph.groups`, `isInputConnected`, `isOutputConnected`, `getInputLink`) and guarded `MagicPhotopeaNode.IS_CHANGED` against missing image files
+>    * **External `replace_tag_in` Input for AI Prompt Replace**: Added an optional `replace_tag_in` (`STRING`, `forceInput`) socket to **Magic Multi-Function AI Prompt Replace** so replacement instructions/tags can be wired dynamically from upstream nodes without breaking existing workflows
 >
 > **V1.5.1 版本介绍 / Version Introduction** 2026-12-06
 >
@@ -65,6 +94,9 @@
 >    * 合并了 [@anupam-orbisai](https://github.com/anupam-orbisai) 贡献的 [PR #15](https://github.com/shigjfg/ComfyUI-Magic-Assistant/pull/15)：使用本地 `llama.cpp` 模式时，启动前会自动核对服务程序是否为正规的 `llama-server`，防止异常配置误启动其他程序，使用更安心
 >    * **Safer Local Backend Startup (PR #15)**: Merged [PR #15](https://github.com/shigjfg/ComfyUI-Magic-Assistant/pull/15) by [@anupam-orbisai](https://github.com/anupam-orbisai) to verify that the configured local `llama.cpp` executable is `llama-server` before starting it
 >
+
+<details>
+<summary>Click to view more previous updates / 点击查看往期更多更新内容</summary>
 
 > **V1.4.9 版本介绍 / Version Introduction** 2026-11-24
 >
@@ -117,9 +149,6 @@
 >
 ><img width="427" height="366" alt="屏幕截图 2026-11-24 070354" src="https://github.com/user-attachments/assets/137c7304-39c5-4e4f-9a8d-5fba4904fa3b" /><img width="1028" height="494" alt="屏幕截图 2026-11-24 070406" src="https://github.com/user-attachments/assets/285c9db3-e4fd-4d0a-a33d-dbfee7e3d4f0" /><img width="1018" height="499" alt="屏幕截图 2026-11-24 070421" src="https://github.com/user-attachments/assets/e6f88956-dfa2-43ba-9e59-061311bd3aa3" /><img width="1028" height="494" alt="屏幕截图 2026-11-24 070439" src="https://github.com/user-attachments/assets/8d48f4e1-e78d-45ae-b588-c294302337cc" /><img width="1021" height="496" alt="屏幕截图 2026-11-24 070445" src="https://github.com/user-attachments/assets/b520fb64-fe6e-443a-8cc7-93620ae331dd" /><img width="1028" height="499" alt="屏幕截图 2026-11-24 070511" src="https://github.com/user-attachments/assets/44fbe974-2572-4716-a5b7-9977eb365659" /><img width="1028" height="506" alt="屏幕截图 2026-11-24 070531" src="https://github.com/user-attachments/assets/338eb814-0b5a-4d32-a99f-537199de130b" />
 > 
-
-<details>
-<summary>Click to view more previous updates / 点击查看往期更多更新内容</summary>
 
 > **V1.4.8 版本介绍 / Version Introduction** 2026-11-17
 > 
@@ -977,6 +1006,7 @@
 * **可选图像参考（V1.4.4）**: 新增 `image` 接口；不接图时保持纯文本调用，接图时会等比压缩并作为视觉消息发送给支持看图的模型，适合图像反推、编辑指令优化等自定义规则。
 * **本地提示词优化后端（V1.4.4）**: 配置中心新增「本地模型」分页，可选择 ComfyUI 官方 TextGenerate 同款文本编码器，或可选的 `backends/llama_cpp` 后端。后端文件不存在时会自动回退到官方文本编码器路径，不影响节点使用。
 * **本地模型配置**: 支持保存多个本地模型配置，可调整后端、模型路径、上下文长度、GPU 层数、生成档位和采样选项。
+* **外接输入与 Bypass 透传（V1.5.2）**: 同时支持可选外接 `original_prompt_in` 与 `replace_tag_in`（`STRING`）动态输入端口；配合 `socketless` 兼容，在 ComfyUI 1.61+ 下设为 Bypass（忽略）时可稳定透传上游提示词。
 
 * **LLM Powered**: Seamlessly integrates with OpenAI-compatible APIs to rewrite or optimize your prompts.
 * **Role-Play & Rules**: Built-in system prompts allow the AI to act as a "Prompt Expert", "Translator", or any custom role you define.
@@ -989,6 +1019,7 @@
 * **Optional image reference (V1.4.4)**: The new `image` input keeps text-only calls unchanged when disconnected. When connected, it is resized proportionally and sent as a vision message to compatible models, supporting custom image-captioning and edit-instruction rules.
 * **Local prompt backends (V1.4.4)**: The new Local Models tab can use ComfyUI's TextGenerate-compatible text encoders or the optional `backends/llama_cpp` server. If the optional backend is absent, the node automatically falls back to the official text-encoder path.
 * **Local model profiles**: Save multiple local-model profiles and adjust the backend, model path, context length, GPU layers, generation preset, and sampling options.
+* **External Inputs & Bypass Pass-Through (V1.5.2)**: Supports optional wired `original_prompt_in` and `replace_tag_in` (`STRING`) inputs alongside `socketless` compatibility so Bypass pass-through works reliably in ComfyUI Frontend 1.61+.
 
 </details>
 
@@ -1166,9 +1197,10 @@ Click the **"📝 编辑提示词"** button at the bottom of the node to open th
 * **自定义权重调节方式（V1.4.0 新增）**: 在“设置 → 界面设置”中，可为每个 LoRA 的权重调节切换原有的紧凑箭头按钮或水平滑条。滑条模式支持自定义步长、最小值、最大值及宽度，可选择显示并直接编辑当前数值，也可开启 ±0.02 范围内自动吸附到 0；节点会自动扩展最小宽度，保证滑条控件完整显示。
 * **Anima 2.9B 模式（V1.4.1 新增）**: 新增 Anima 2.9B（40 层）LoRA 模式。在节点设置中开启后，可在 Anima 2.9B（40 层）模型上加载旧版 28 层 Anima LoRA；重映射在内存中完成（28→40 层），不写盘、不改原文件、不生成副本。仅标准加载路径生效（Klein / SDNQ 模式走专用加载器，不受影响）；非 Anima 或已是 40 层的 LoRA 原样加载。
 * **LoRA-Manager 互通与缓存加速（V1.4.8 新增，整合自 [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader)）**: 兼容读写 `ComfyUI-LoRA-Manager` 的 `<模型名>.metadata.json` sidecar 与 SQLite 缓存，互通标题（支持展示与检索）、备注持久化、触发词、作者推荐权重及预览图，并支持 WebP 磁盘缩略图缓存。
-* **作者推荐权重与独立 CLIP 权重（V1.4.9 新增）**: 自动从 Civitai 描述中解析并持久化作者推荐权重，行内有推荐值时显示紧凑「荐」标签（单击一键套用）；标准加载路径支持独立 CLIP 权重（默认跟随模型权重，右键切换跟随/自定义，可在「⚙️设置 → 布局样式 → 列表显示」中开关显示）。
+* **作者推荐权重（v2 范围/手动编辑）与独立 CLIP 权重（V1.4.9 新增 / V1.5.2 升级）**: 自动从 Civitai 描述按 v2 口径解析并持久化单值（如 `0.70`）及滑块范围（如 `0.5~1.5`、`-4~4`），行内固定 82px 紧凑「荐」药丸支持一键套用及超滑条上下限琥珀提醒；在可拖拽的「编辑 LoRA」弹窗中可直接手动修改/清空推荐权重并实时同步全画布与跨工作流同文件 LoRA；标准加载路径支持独立 CLIP 权重（默认跟随模型权重，右键切换跟随/自定义，可在「⚙️设置 → 布局样式 → 列表显示」中开关显示）。
 * **多触发词逐项屏蔽 & 文件夹眼睛忽略（V1.4.9 升级）**: 顶部状态条提供全局「触发词」总开关，每条 LoRA 的 `🏷️` 按钮支持左键编辑、右键开关或弹出多触发词逐项勾选屏蔽菜单；文件夹标题栏配备独立眼睛/划掉眼睛忽略按钮（支持自定义忽略/未忽略全局配色），左键标题折叠/展开，拖拽 LoRA 到文件夹上下边缘可精准插空，文件夹右键支持「保存为预设组」。
-* **LORA 串导入、替换重同步 & 悬浮交互体验（V1.4.9 新增 / V1.5.1 升级，整合自 [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader)）**: 「➕ 添加 Lora」弹窗顶部支持「📋 导入 LORA 串」，可直接粘贴 `<lora:名称:权重:CLIP权重>` 或**拖入 ComfyUI 出图（PNG / WebP / JPG）与工作流 `.json`（兼容 WeiLin 堆，自动过滤静音/旁路与未接线节点）**，并支持只读查看与复制原图提示词及采样参数；内置 10 大基础模型家族防跨家族误配、十六进制中文文件名解码与近似匹配选择器；行右键与导入弹窗均可对缺失 LoRA 标红并一键检索 RED / Civitai 候选与多站直达链接；「编辑 LoRA」弹窗支持本地点击/拖入上传替换封面；「📂 预设与收藏」与「⚙️ 设置」为无全屏遮罩可拖拽悬浮窗口，支持 JSON 备份导出/导入、「⚡ 一键补全当前工作流」、目录即时重扫、图库滚动懒加载及 Civitai 连接池/按名回退。
+* **LORA 串导入、替换重同步 & 悬浮交互体验（V1.4.9 新增 / V1.5.1 升级，整合自 [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader)）**: 「➕ 添加 Lora」弹窗顶部支持「📋 导入 LORA 串」，可直接粘贴 `<lora:名称:权重:CLIP权重>` 或**拖入 ComfyUI 出图（PNG / WebP / JPG）与工作流 `.json`（兼容 WeiLin 堆与 `clipStrength`/`clip_strength`，容忍脏 JSON 中的 `NaN`/`Infinity`/`undefined`，自动过滤静音/旁路与未接线节点）**，并支持只读查看与复制原图提示词及采样参数；内置 10 大基础模型家族防跨家族误配、十六进制中文文件名解码与近似匹配选择器；行右键与导入弹窗均可对缺失 LoRA 标红并一键检索 RED / Civitai 候选与多站直达链接；「编辑 LoRA」弹窗支持本地点击/拖入上传替换封面；「📂 预设与收藏」与「⚙️ 设置」为无全屏遮罩可拖拽悬浮窗口，支持 JSON 备份导出/导入、「⚡ 一键补全当前工作流」、目录即时重扫、图库滚动懒加载及 Civitai 连接池/按名回退。
+* **路径重匹配、滑块零点修正、跨节点同步与安全保护（V1.5.2 新增，整合自 [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader)）**: 顶部多选栏新增磁铁按钮，一键重扫修复移动目录后的 LoRA 路径并在重名冲突时弹出暗黑页内选择框；修改或清空备注/触发词自动跨节点同步；重写权重滑块真实零点算法与 7px 轨道留白，单行渲染异常兜底，画布缩放 `< 22%` 自动隐藏内嵌 DOM 面板；信息管理弹窗新增「权重待补」徽章与「全选 / 反选 / 只选待补 / 清空」四按钮；后端写/删路由统一同源与类型校验、预览下载限 Civitai HTTPS 防 SSRF、sidecar 仅允许相对图片路径，删除 LoRA 与预设优先送入系统回收站。
 
 * **Visual Management**: Beautiful gallery interface to browse and manage all your LoRAs. No more scrolling through long dropdown lists!
 * **Folder Organization**: Organize LoRAs into custom folders for better categorization and management.
@@ -1194,9 +1226,10 @@ Click the **"📝 编辑提示词"** button at the bottom of the node to open th
 * **Customizable Weight Controls (New in V1.4.0)**: In Settings → Interface Settings, switch between the original compact arrow buttons and a horizontal slider for adjusting each LoRA's weight. Slider mode supports configurable step size, minimum/maximum values, and width; it can optionally show a directly editable current value and snap to zero within ±0.02. The node automatically expands its minimum width so the slider controls remain fully visible.
 * **Anima 2.9B Mode (New in V1.4.1)**: Added Anima 2.9B (40-layer) LoRA mode. Enable it in node settings to load legacy 28-layer Anima LoRAs on Anima 2.9B (40-layer) models; remapping happens in memory (28→40 layers) without writing to disk or modifying original files. Applies only to the standard loading path (Klein / SDNQ modes use dedicated loaders and are unaffected); non-Anima or already-40-layer LoRAs load unchanged.
 * **LoRA-Manager Interop & WebP Thumbnails (New in V1.4.8, integrated from [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader))**: Reads and writes `ComfyUI-LoRA-Manager` `<stem>.metadata.json` sidecars and SQLite cache to sync titles (displayed & searchable), persistent notes, trigger words, author recommended weights, and preview images with disk-cached WebP thumbnails.
-* **Author Recommended Weights & Independent CLIP Weights (New in V1.4.9)**: Automatically parses and persists recommended weights from Civitai metadata with a compact one-click apply badge when available; supports independent follow/custom CLIP weights on the standard loading path (both columns configurable under Settings → Layout Style → List Display).
+* **Author Recommended Weights (v2 Ranges & Manual Editing) & Independent CLIP Weights (New in V1.4.9 / Upgraded in V1.5.2)**: Automatically parses and persists v2 single values (`0.70`) and slider ranges (`0.5~1.5`, `-4~4`) from Civitai metadata with an 82px inline pill supporting one-click apply and amber out-of-range warnings; edit or clear recommended weights directly in the draggable Edit LoRA modal with live cross-node & cross-workflow sync; supports independent follow/custom CLIP weights on the standard loading path (both columns configurable under Settings → Layout Style → List Display).
 * **Per-Word Trigger Blocking & Folder Eye Ignore (Upgraded in V1.4.9)**: Master Triggers toggle plus per-row `🏷️` trigger switch (left-click to edit, right-click to toggle or open a per-word checklist for multi-word triggers); dedicated eye/crossed-eye folder ignore button with separate global ignored/normal colors, left-click folder title to collapse/expand, edge-insert drag & drop, and "Save as Preset Group" in the folder context menu.
-* **LORA String / Media Import, Missing Link Finder & Cover Upload (New in V1.4.9 / Upgraded in V1.5.1, integrated from [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader))**: Add LoRA dialog includes `📋 Import LORA String`, supporting both `<lora:name:weight:clip>` text and **drag-and-drop ComfyUI images (PNG / WebP / JPG) & workflow `.json` files (including WeiLin stacks, filtering muted/bypassed/disconnected nodes)** with built-in Prompt & Sampling Params viewers; enforces 10 base-model families to avoid cross-family mismatches, decodes hex-encoded CJK filenames, highlights missing LoRAs with an online RED / Civitai link finder and multi-site search shortcuts, and lets you upload/replace covers directly in the Edit LoRA modal; paired with `rescan=1` instant directory refresh, scroll lazy-loaded gallery, Keep-Alive Civitai lookup with name fallback, modeless floating `📂Preset` / `⚙️Settings` windows, JSON backup, and full ComfyUI Desktop compatibility.
+* **LORA String / Media Import, Missing Link Finder & Cover Upload (New in V1.4.9 / Upgraded in V1.5.1, integrated from [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader))**: Add LoRA dialog includes `📋 Import LORA String`, supporting both `<lora:name:weight:clip>` text and **drag-and-drop ComfyUI images (PNG / WebP / JPG) & workflow `.json` files (including WeiLin stacks, `clipStrength`/`clip_strength`, loose JSON recovery for bare `NaN`/`Infinity`/`undefined`, filtering muted/bypassed/disconnected nodes)** with built-in Prompt & Sampling Params viewers; enforces 10 base-model families to avoid cross-family mismatches, decodes hex-encoded CJK filenames, highlights missing LoRAs with an online RED / Civitai link finder and multi-site search shortcuts, and lets you upload/replace covers directly in the Edit LoRA modal; paired with `rescan=1` instant directory refresh, scroll lazy-loaded gallery, Keep-Alive Civitai lookup with name fallback, modeless floating `📂Preset` / `⚙️Settings` windows, JSON backup, and full ComfyUI Desktop compatibility.
+* **Path Relinking, True Slider Zero-Point, Cross-Node Sync & Security Guards (New in V1.5.2, integrated from [ComfyUI-lyw-MA-Loader](https://github.com/shengdaklp99/ComfyUI-lyw-MA-Loader))**: Added a top-bar magnet button to rescan and relink moved LoRAs with an in-page duplicate-name picker; editing or explicitly clearing notes/trigger words syncs across all nodes sharing the same file; accurate slider zero-point geometry with 7px track padding, per-row `try/catch` render fallback, and automatic DOM hiding below `22%` canvas zoom; batch metadata dialog adds a **Weight Pending** badge and **Select All / Invert / Pending Only / Clear** controls; backend write/delete routes enforce same-origin & Content-Type guards, HTTPS Civitai-only preview downloads, relative-only sidecar preview paths, and Recycle Bin deletion via `send2trash`.
 
 </details>
 

@@ -216,12 +216,44 @@ function inputLink(node, name) {
     if (!node.graph) return null;
     const index = inputIndex(node, name);
     if (index < 0) return null;
-    return node.getInputLink?.(index) ?? graphLink(node.graph, node.inputs[index].link);
+    if (typeof node.getInputLink === "function") {
+        return node.getInputLink(index) ?? null;
+    }
+    return graphLink(node.graph, node.inputs[index].link);
 }
 
 function isLinked(node, name) {
     const index = inputIndex(node, name);
-    return index >= 0 && (inputLink(node, name) !== null || node.inputs[index].link != null);
+    if (index < 0) return false;
+    if (node.graph && typeof node.isInputConnected === "function") {
+        return Boolean(node.isInputConnected(index));
+    }
+    return inputLink(node, name) !== null || node.inputs[index].link != null;
+}
+
+function outputLinks(node, index) {
+    const graph = node.graph;
+    if (graph?.links) {
+        const allLinks = typeof graph.links.values === "function"
+            ? graph.links.values()
+            : Object.values(graph.links);
+        const matched = [];
+        for (const link of allLinks) {
+            if (link && link.origin_id === node.id && link.origin_slot === index) {
+                matched.push(link);
+            }
+        }
+        return matched;
+    }
+    const ids = node.outputs?.[index]?.links ?? [];
+    return ids.map((id) => graphLink(graph, id)).filter(Boolean);
+}
+
+function isOutputSlotConnected(node, index) {
+    if (node.graph && typeof node.isOutputConnected === "function") {
+        return Boolean(node.isOutputConnected(index));
+    }
+    return Boolean(node.outputs?.[index]?.links?.length);
 }
 
 function withGraphChange(node, operation) {
@@ -252,8 +284,7 @@ function migrateAuxiliaryOutputs(node) {
     const source = cropSource(node);
     if (!source) return;
     for (const index of [2, 3]) {
-        for (const id of [...(node.outputs?.[index]?.links ?? [])]) {
-            const link = graphLink(node.graph, id);
+        for (const link of outputLinks(node, index)) {
             const target = link && node.graph?.getNodeById?.(link.target_id);
             if (!target || target === source || target === node) continue;
             source.connect?.(index, target, link.target_slot);
@@ -277,7 +308,7 @@ function syncPorts(node, userChange = false) {
         // Only remove trailing slots: output 0/1 and connected compatibility slots retain their indices.
         for (let index = (node.outputs?.length ?? 0) - 1; index >= 2; index--) {
             const slot = node.outputs[index];
-            if (slot.links?.length || index < node.outputs.length - 1) {
+            if (isOutputSlotConnected(node, index) || index < node.outputs.length - 1) {
                 slot._magicMaskEditLegacy = true;
             } else node.removeOutput?.(index);
         }

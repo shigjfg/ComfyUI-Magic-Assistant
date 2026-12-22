@@ -67,7 +67,7 @@ api.addEventListener("magic_photopea_imported", ({ detail }) => {
 if (typeof window !== "undefined") {
     window.addEventListener("magic-language-change", () => {
         try {
-            const nodes = app.graph?._nodes || [];
+            const nodes = app.graph?.nodes ?? app.graph?._nodes ?? [];
             for (const n of nodes) {
                 if (n?.type === NODE_NAME || n?.comfyClass === NODE_NAME) {
                     n.setDirtyCanvas?.(true, true);

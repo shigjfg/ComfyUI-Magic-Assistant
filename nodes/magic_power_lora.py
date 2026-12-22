@@ -33,6 +33,126 @@ from datetime import datetime, timezone
 from collections import defaultdict
 
 _LORA_PREVIEW_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".preview.png", ".preview.jpg", ".cover.png", ".cover.jpg")
+_CIVITAI_PREVIEW_HOSTS = ("civitai.com", "civitai.red")
+
+
+def _local_hosts(request):
+    hosts = {"127.0.0.1", "localhost", "[::1]", "::1"}
+    for header in ("Host", "X-Forwarded-Host"):
+        host = (request.headers.get(header) or "").strip().lower().split(",")[0].strip()
+        if host:
+            hosts.add(host)
+            hosts.add(host.split(":")[0])
+    return hosts
+
+
+def _origin_allowed(request):
+    hosts = _local_hosts(request)
+    for header in ("Origin", "Referer"):
+        value = request.headers.get(header)
+        if not value:
+            continue
+        netloc = urllib.parse.urlparse(value).netloc.lower()
+        if not netloc:
+            continue
+        return netloc in hosts or netloc.split(":")[0] in hosts
+    return True
+
+
+def _write_guard(request):
+    """写/删类路由共用闸门：同源校验 + Content-Type 白名单（防跨站与 text/plain 绕过预检）。"""
+    if not _origin_allowed(request):
+        print("⛔ [MagicPowerLora] 拒绝跨站写请求:", request.headers.get("Origin") or request.headers.get("Referer"))
+        return web.json_response({"status": "error", "message": "已拒绝跨站请求"}, status=403)
+    ctype = (request.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype and not (ctype == "application/json" or ctype == "application/octet-stream"
+                      or ctype.startswith("image/")):
+        return web.json_response({"status": "error", "message": "不支持的请求类型"}, status=415)
+    return None
+
+
+try:
+    from send2trash import send2trash as _send2trash
+except Exception:
+    _send2trash = None
+
+
+def _trash(path):
+    """删除文件优先送入系统回收站；send2trash 不可用时回退 os.remove。"""
+    if _send2trash is not None:
+        _send2trash(path)
+        return "trash"
+    os.remove(path)
+    return "remove"
+
+
+def _is_network_path(value):
+    r"""网络共享路径（\\host\share 或 //host/share）与含 NUL 的串：碰文件系统前先拒绝。"""
+    s = str(value or "").strip()
+    return (not s) or ("\x00" in s) or s.startswith(("\\\\", "//"))
+
+
+def _plain_file_name(value, *, allow_leading_underscore=False):
+    """校验单个纯文件名（拒绝路径分隔符、盘符、父级引用、NUL）。"""
+    name = str(value or "").strip()
+    if not name or name in (".", ".."):
+        return None
+    if "\x00" in name or "/" in name or "\\" in name or ".." in name:
+        return None
+    if len(name) >= 2 and name[1] == ":":
+        return None
+    if not allow_leading_underscore and name.startswith("_"):
+        return None
+    return name
+
+
+def _path_inside(path, root):
+    """realpath 后判断 path 是否位于 root 内（兼容 Windows 大小写）。"""
+    try:
+        real = os.path.normcase(os.path.realpath(path))
+        base = os.path.normcase(os.path.realpath(root))
+        return os.path.commonpath([real, base]) == base
+    except (ValueError, OSError):
+        return False
+
+
+def _preset_file_path(preset_name):
+    """预设名 → <preset_dir>/<name>.json；非法纯文件名或越出预设目录时返回 None。"""
+    name = _plain_file_name(preset_name)
+    if not name:
+        return None
+    base = get_preset_dir()
+    target = os.path.join(base, name + ".json")
+    if not _path_inside(target, base):
+        return None
+    try:
+        if os.path.normcase(os.path.dirname(os.path.realpath(target))) != os.path.normcase(os.path.realpath(base)):
+            return None
+    except OSError:
+        return None
+    return target
+
+
+def _is_allowed_preview_url(url):
+    """预览图下载仅允许 Civitai 官方域名通过 HTTPS 获取，拒绝 file:/http:/内网与第三方站点。"""
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == base or host.endswith("." + base) for base in _CIVITAI_PREVIEW_HOSTS)
 
 try:
     import cv2
@@ -94,6 +214,7 @@ def _lm_info(lora_path):
     if not meta:
         return {}
     rec_w, rec_src = lm_sidecar.recommended_weight(meta)
+    rec_text = str(meta.get("recommended_weight_text") or "").strip()
     return {
         "title": lm_sidecar.title(meta),
         "notes": lm_sidecar.notes(meta),
@@ -101,6 +222,11 @@ def _lm_info(lora_path):
         "base_model": str(meta.get("base_model") or "").strip(),
         "recommended_weight": rec_w,
         "recommended_weight_source": rec_src,
+        "recommended_weight_text": rec_text,
+        "recommended_weight_checked": bool(meta.get("recommended_weight_checked")) if meta.get("recommended_weight_checked") is not None else None,
+        "recommended_weight_ver": meta.get("recommended_weight_ver"),
+        "trigger_words_set": bool(meta.get("trigger_words_set")),
+        "notes_set": bool(meta.get("notes_set")),
     }
 
 
@@ -236,6 +362,8 @@ def _lm_preview_usable(url):
         return False
     if url.lower().startswith(("http://", "https://")):
         return True
+    if _is_network_path(url):
+        return False
     return os.path.isfile(url.replace("/", os.sep))
 
 
@@ -554,7 +682,7 @@ class MagicPowerLoraLoader:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "lora_stack": ("STRING", {"default": "[]", "multiline": False}),
+                "lora_stack": ("STRING", {"default": "[]", "multiline": False, "socketless": True}),
             },
             "optional": {
                 "model": ("MODEL",),
@@ -1011,20 +1139,6 @@ class MagicPowerLoraLoader:
                         lora_path = None
                         try:
                             lora_path = folder_paths.get_full_path("loras", lora_name) or folder_paths.get_full_path("loras", lora_name.replace("\\", "/"))
-                            if lora_path is None:
-                                lora_folders = folder_paths.get_folder_paths("loras") or []
-                                if lora_folders:
-                                    for lora_folder in lora_folders:
-                                        for name_variant in (lora_name, lora_name.replace("\\", "/"), lora_name.replace("/", "\\")):
-                                            potential_path = os.path.normpath(os.path.join(lora_folder, name_variant))
-                                            if os.path.isfile(potential_path):
-                                                lora_path = potential_path
-                                                break
-                                        if lora_path is not None:
-                                            break
-                                if lora_path is None and lora_folders:
-                                    fallback = os.path.normpath(os.path.join(lora_folders[0], lora_name))
-                                    lora_path = fallback if os.path.isfile(fallback) else None
                         except Exception:
                             pass
                         if not lora_path or not os.path.isfile(lora_path):
@@ -1480,12 +1594,24 @@ def _get_lora_metadata_inventory():
             try:
                 meta = _lm_meta(lora_path) if lora_path else None
                 rec_w, _ = lm_sidecar.recommended_weight(meta)
+                rec_text = str((meta or {}).get("recommended_weight_text") or "").strip() if isinstance(meta, dict) else ""
                 rec_checked = bool(meta.get("recommended_weight_checked")) if isinstance(meta, dict) else False
-                rec_available = rec_w is not None or (
-                    not rec_checked and _civitai_recommended_weight_available(lora_path, meta))
+                rec_ver = meta.get("recommended_weight_ver") if isinstance(meta, dict) else None
+                rec_ver_ok = rec_ver == _RECOMMENDED_WEIGHT_VER
+                rec_settled = bool(rec_checked) and rec_ver_ok
+                rec_available = bool(lora_path) and not rec_settled
+                if not rec_available and bool(lora_path) and (rec_w is not None or rec_text != ""):
+                    rec_available = _recommended_weight_differs_from_source(meta)
+                metadata[name]["recommended_weight_stale"] = bool(rec_available and rec_checked and rec_ver_ok)
+                metadata[name]["recommended_weight_checked"] = rec_checked
+                metadata[name]["recommended_weight_ver"] = rec_ver
             except Exception:
-                rec_w, rec_available = None, False
+                rec_w, rec_available, rec_text = None, False, ""
+                metadata[name]["recommended_weight_stale"] = False
+                metadata[name]["recommended_weight_checked"] = False
+                metadata[name]["recommended_weight_ver"] = None
             metadata[name]["recommended_weight"] = rec_w
+            metadata[name]["recommended_weight_text"] = rec_text
             metadata[name]["recommended_weight_available"] = rec_available
             if not lora_path:
                 errors.append({"path": name, "error": "LoRA文件未找到"})
@@ -1789,6 +1915,9 @@ async def get_preset_meta(request):
 
 @PromptServer.instance.routes.post("/ma/lora/preset_meta")
 async def save_preset_meta(request):
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         cats = []
@@ -1852,6 +1981,9 @@ async def get_favorites(request):
 
 @PromptServer.instance.routes.post("/ma/lora/favorites")
 async def save_favorites(request):
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         raw = data.get("collections") or []
@@ -1911,6 +2043,9 @@ async def get_lora_notes(request):
 
 @PromptServer.instance.routes.post("/ma/lora/notes")
 async def save_lora_notes(request):
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         name = str(data.get("name") or "").strip()[:512]
@@ -1923,6 +2058,13 @@ async def save_lora_notes(request):
         else:
             notes.pop(name, None)
         _save_notes(notes)
+        try:
+            lora_path = folder_paths.get_full_path("loras", name)
+            if lora_path and os.path.exists(lora_path):
+                lm_sidecar.write(lora_path, notes=note, notes_set=True)
+                _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
+        except Exception as e:
+            print(f"⚠️ [MagicPowerLora] 同步 Lora-Manager 备注失败: {e}")
         return web.json_response({"status": "success", "notes": notes})
     except Exception as e:
         return web.json_response({"status": "error", "message": str(e)})
@@ -1946,6 +2088,62 @@ async def get_lm_info(request):
         return web.json_response({"info": {}, "error": str(e)})
 
 
+@PromptServer.instance.routes.get("/ma/lora/info")
+async def get_lora_info_one(request):
+    """单个 LoRA 的实时 sidecar 信息（编辑弹窗打开时拉取，避免缓存过期）。"""
+    try:
+        name = str(request.query.get("name") or request.query.get("lora_name") or "").strip()
+        if not name:
+            return web.json_response({"status": "error", "message": "缺少 name 参数"}, status=400)
+        lora_path = folder_paths.get_full_path("loras", name)
+        if not lora_path or not os.path.isfile(lora_path):
+            return web.json_response({"status": "error", "message": f"LoRA文件未找到: {name}"}, status=404)
+        return web.json_response({"status": "success", "name": name, "info": _lm_info(lora_path)})
+    except Exception as e:
+        return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+
+@PromptServer.instance.routes.post("/ma/lora/set_recommended_weight")
+async def set_recommended_weight(request):
+    """手动设置或清除作者推荐权重，支持单值（0.70）与范围（0.5~1.5、-4~4）。"""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
+    try:
+        data = await request.json()
+        name = str(data.get("lora_name") or data.get("lora_filename") or "").strip()
+        raw = str(data.get("text") if data.get("text") is not None else data.get("value") or "").strip()
+        if not name:
+            return web.json_response({"status": "error", "message": "缺少lora_name参数"}, status=400)
+        lora_path = folder_paths.get_full_path("loras", name)
+        if not lora_path or not os.path.isfile(lora_path):
+            return web.json_response({"status": "error", "message": f"LoRA文件未找到: {name}"}, status=404)
+        if not raw:
+            lm_sidecar.write(lora_path, recommended_weight_clear=True,
+                             recommended_weight_source="", recommended_weight_text="",
+                             recommended_weight_checked=False, recommended_weight_ver=None)
+            _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
+            _META_INVENTORY_CACHE.clear()
+            return web.json_response({"status": "success", "recommended_weight": None,
+                                      "recommended_weight_text": "", "recommended_weight_source": ""})
+        weight, text_val = _parse_weight_input(raw)
+        if weight is None and not text_val:
+            return web.json_response(
+                {"status": "error", "message": "格式不对：单值写 0.70；范围写 0.5~1.5 或 -4~4"}, status=400)
+        lm_sidecar.write(lora_path, recommended_weight=weight,
+                         recommended_weight_clear=weight is None,
+                         recommended_weight_source="手动", recommended_weight_text=text_val,
+                         recommended_weight_checked=True, recommended_weight_ver=_RECOMMENDED_WEIGHT_VER)
+        _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
+        _META_INVENTORY_CACHE.clear()
+        return web.json_response({"status": "success", "recommended_weight": weight,
+                                  "recommended_weight_text": text_val,
+                                  "recommended_weight_source": "手动"})
+    except Exception as e:
+        print(f"⚠️ [MagicPowerLora] 保存作者推荐权重失败: {e}")
+        return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+
 @PromptServer.instance.routes.get("/ma/lora/paths")
 async def get_lora_paths(request):
     """LoRA 绝对路径映射，供编辑窗口显示位置。"""
@@ -1963,6 +2161,9 @@ async def get_lora_paths(request):
 @PromptServer.instance.routes.post("/ma/lora/open_folder")
 async def open_lora_folder(request):
     """在系统文件管理器中打开该 LoRA 所在目录。"""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         name = str(data.get("lora_name") or "").strip()
@@ -1983,13 +2184,18 @@ async def open_lora_folder(request):
 
 @PromptServer.instance.routes.post("/ma/lora/save_preset")
 async def save_preset(request):
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
-        preset_name = data.get("name")
+        preset_name = _plain_file_name(data.get("name"))
         content = data.get("content")
-        if not preset_name or not content: return web.json_response({"status": "error"})
-        
-        file_path = os.path.join(get_preset_dir(), f"{preset_name}.json")
+        if not preset_name or not content:
+            return web.json_response({"status": "error", "message": "预设名称必须是纯文件名且不能以下划线开头"}, status=400)
+        file_path = _preset_file_path(preset_name)
+        if not file_path:
+            return web.json_response({"status": "error", "message": "预设名称必须是纯文件名且不能以下划线开头"}, status=400)
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(content, f, indent=4, ensure_ascii=False)
         if "category" in data:
@@ -1998,9 +2204,9 @@ async def save_preset(request):
             if category:
                 if category not in meta["categories"]:
                     meta["categories"].append(category)
-                meta["assignments"][str(preset_name)] = category
+                meta["assignments"][preset_name] = category
             else:
-                meta["assignments"].pop(str(preset_name), None)
+                meta["assignments"].pop(preset_name, None)
             _save_preset_meta(meta)
         return web.json_response({"status": "success"})
     except Exception as e: return web.json_response({"status": "error", "message": str(e)})
@@ -2021,18 +2227,21 @@ async def get_presets(request):
 
 @PromptServer.instance.routes.post("/ma/lora/delete_preset")
 async def delete_preset(request):
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
-        preset_name = data.get("name")
-        if not preset_name: return web.json_response({"status": "error", "message": "缺少预设名称"})
-        
-        preset_dir = get_preset_dir()
-        file_path = os.path.join(preset_dir, f"{preset_name}.json")
-        
+        preset_name = _plain_file_name(data.get("name"))
+        if not preset_name:
+            return web.json_response({"status": "error", "message": "预设名称必须是纯文件名且不能以下划线开头"}, status=400)
+        file_path = _preset_file_path(preset_name)
+        if not file_path:
+            return web.json_response({"status": "error", "message": "预设名称必须是纯文件名且不能以下划线开头"}, status=400)
         if os.path.exists(file_path):
-            os.remove(file_path)
+            _trash(file_path)
             meta = _load_preset_meta()
-            meta["assignments"].pop(str(preset_name), None)
+            meta["assignments"].pop(preset_name, None)
             _save_preset_meta(meta)
             return web.json_response({"status": "success", "message": f"预设 '{preset_name}' 已删除"})
         else:
@@ -2041,6 +2250,9 @@ async def delete_preset(request):
 
 @PromptServer.instance.routes.post("/ma/lora/rename_preset")
 async def rename_preset(request):
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         old = str(data.get("old") or "").strip()
@@ -2049,13 +2261,10 @@ async def rename_preset(request):
             return web.json_response({"status": "error", "message": "缺少旧名称或新名称"})
         if old == new:
             return web.json_response({"status": "success"})
-        invalid = ("/", "\\", "..")
-        if any(c in old for c in invalid) or any(c in new for c in invalid) or new.startswith("_") or old.startswith("_"):
-            return web.json_response({"status": "error", "message": "预设名称不能包含路径符号或以下划线开头"})
-
-        preset_dir = get_preset_dir()
-        src = os.path.join(preset_dir, f"{old}.json")
-        dst = os.path.join(preset_dir, f"{new}.json")
+        src = _preset_file_path(old)
+        dst = _preset_file_path(new)
+        if not src or not dst:
+            return web.json_response({"status": "error", "message": "预设名称必须是纯文件名且不能以下划线开头"}, status=400)
         if not os.path.isfile(src):
             return web.json_response({"status": "error", "message": "原预设不存在"})
         if os.path.exists(dst):
@@ -2762,6 +2971,7 @@ def _fetch_civitai_by_version(version_id, include_model=True):
 
 
 # --- 原作者推荐权重解析（从 Civitai 描述文本提取） ---
+_RECOMMENDED_WEIGHT_VER = 2
 # 只匹配明确的"推荐/建议/权重"语义 + 0.x 数值，避免把 CFG/steps 等误当成权重。
 _RE_WEIGHT_HINT = (
     r"(?:suggested\s+ranges?|suggested\s+strength|suggested\s+weight|"
@@ -2769,8 +2979,22 @@ _RE_WEIGHT_HINT = (
     r"recommended\s+for\s+general\s+use|recommend\s+to\s+keep\s+it\s+at|"
     r"recommended|suggested|recommend|suggest|"
     r"推荐权重|推荐值|建议权重|建议值|权重|强度|"
-    r"strength|weights?|over)"
+    r"strength|weights?)"
 )
+_RE_RANGE_STRICT = re.compile(
+    r"(?:recommended\s+range|suggested\s+range|recommended\s+(?:lora\s+)?(?:strength|weight|range)|"
+    r"suggested\s+(?:strength|weight)|lora\s+weight|"
+    r"推荐(?:\s*lora)?\s*(?:强度|权重|值)|建议(?:\s*lora)?\s*(?:强度|权重|值)|权重范围|强度范围)"
+    r"\s*[:：]?\s*[^\d+-]{0,40}?"
+    r"([+-]?\d+(?:\.\d+)?)\s*(?:[-–—~～]\s*|\s*(?:to|and|到|至)\s*)\s*([+-]?\d+(?:\.\d+)?)",
+    re.I,
+)
+
+
+def _fmt_num(x):
+    return ("%.2f" % x).rstrip("0").rstrip(".")
+
+
 _RE_WEIGHT_NUM = r"(0\.\d+|[01](?:\.0)?)"
 _RE_WEIGHT_PHRASE = re.compile(
     _RE_WEIGHT_HINT + r"\s*[:：]?\s*(?:around|about|start\s+at|approximately|约|大约|至)?\s*"
@@ -2787,16 +3011,8 @@ def _html_to_text(value):
     return re.sub(r"\s+", " ", txt).strip()
 
 
-def _extract_recommended_weight(civitai_data=None, lora_path=None):
-    """从本地已存信息或 Civitai 作者描述里解析推荐权重。
-
-    返回 (weight:float|None, source:str)。范围取下限作为起步推荐值。
-    优先级：sidecar 已持久化 > 版本描述 > 模型描述 > sidecar notes。
-    """
-    if lora_path:
-        saved_w, saved_src = lm_sidecar.recommended_weight(_lm_meta(lora_path))
-        if saved_w is not None:
-            return saved_w, saved_src
+def _weight_candidates(civitai_data=None, meta=None):
+    """可解析推荐权重的文本来源：版本描述 > 模型描述 > sidecar 备注。"""
     candidates = []
     if isinstance(civitai_data, dict):
         version_desc = civitai_data.get("description")
@@ -2805,24 +3021,43 @@ def _extract_recommended_weight(civitai_data=None, lora_path=None):
         model = civitai_data.get("model")
         if isinstance(model, dict) and model.get("description"):
             candidates.append(("模型描述", model.get("description")))
-    if lora_path:
-        meta = _lm_meta(lora_path)
-        if isinstance(meta, dict):
-            note = str(meta.get("notes") or "").strip()
-            if note:
-                candidates.append(("备注", note))
-            cv = meta.get("civitai")
-            if isinstance(cv, dict):
-                m = cv.get("model")
-                if isinstance(m, dict) and m.get("description"):
-                    candidates.append(("模型描述", m.get("description")))
-            md = str(meta.get("modelDescription") or "").strip()
-            if md:
-                candidates.append(("模型描述", md))
+    if isinstance(meta, dict):
+        desc = meta.get("description")
+        if isinstance(desc, str) and desc.strip():
+            candidates.append(("版本描述", desc))
+        note = str(meta.get("notes") or "").strip()
+        if note:
+            candidates.append(("备注", note))
+        cv = meta.get("civitai")
+        if isinstance(cv, dict):
+            m = cv.get("model")
+            if isinstance(m, dict) and m.get("description"):
+                candidates.append(("模型描述", m.get("description")))
+            cv_desc = cv.get("description")
+            if isinstance(cv_desc, str) and cv_desc.strip():
+                candidates.append(("版本描述", cv_desc))
+        md = str(meta.get("modelDescription") or "").strip()
+        if md:
+            candidates.append(("模型描述", md))
+    return candidates
+
+
+def _scan_weight_candidates(candidates):
+    """在若干描述文本里找推荐权重：范围优先（滑块 LoRA），其次 0~1 单值。"""
     for label, raw in candidates:
         text = _html_to_text(raw)
         if not text:
             continue
+        m = _RE_RANGE_STRICT.search(text)
+        if m:
+            try:
+                lo, hi = float(m.group(1)), float(m.group(2))
+            except (TypeError, ValueError):
+                lo = hi = None
+            if lo is not None and hi is not None and lo < hi and -9 <= lo and hi <= 9:
+                t = "%s~%s" % (_fmt_num(lo), _fmt_num(hi))
+                w = round(lo, 2) if 0.01 <= lo <= 1.0 else None
+                return w, "%s：%s" % (label, m.group(0)[:60]), t
         for match in _RE_WEIGHT_PHRASE.finditer(text):
             nums = [g for g in match.groups() if g]
             try:
@@ -2831,8 +3066,44 @@ def _extract_recommended_weight(civitai_data=None, lora_path=None):
                 val = None
             if val is None or not (0.01 <= val <= 1.0):
                 continue
-            return round(val, 2), "%s：%s" % (label, match.group(0)[:60])
-    return None, ""
+            return round(val, 2), "%s：%s" % (label, match.group(0)[:60]), None
+    return None, "", None
+
+
+def _recommended_weight_differs_from_source(meta):
+    """本地描述可解析出的权重/范围与已持久化结论不一致时返回 True。"""
+    if not isinstance(meta, dict):
+        return False
+    saved_w, _saved_src = lm_sidecar.recommended_weight(meta)
+    saved_text = str(meta.get("recommended_weight_text") or "").strip()
+    if saved_w is None and not saved_text:
+        return False
+    weight, _src, text_val = _scan_weight_candidates(_weight_candidates(None, meta))
+    if text_val:
+        return saved_text != text_val
+    if weight is not None:
+        return saved_w != weight or saved_text != ""
+    return False
+
+
+def _extract_recommended_weight(civitai_data=None, lora_path=None, force=False):
+    """从本地已存信息或 Civitai 作者描述里解析推荐权重。
+
+    返回 (weight:float|None, source:str, weight_text:str|None)。
+    """
+    if lora_path and not force:
+        meta = _lm_meta(lora_path)
+        saved_text = str((meta or {}).get("recommended_weight_text") or "").strip() if isinstance(meta, dict) else ""
+        ver_ok = isinstance(meta, dict) and meta.get("recommended_weight_ver") == _RECOMMENDED_WEIGHT_VER
+        if ver_ok:
+            if saved_text and meta.get("recommended_weight_checked") is True:
+                saved_w, saved_src = lm_sidecar.recommended_weight(meta)
+                return saved_w, saved_src, saved_text
+            saved_w, saved_src = lm_sidecar.recommended_weight(meta)
+            if saved_w is not None:
+                return saved_w, saved_src, (saved_text or None)
+    candidates = _weight_candidates(civitai_data, _lm_meta(lora_path) if lora_path else None)
+    return _scan_weight_candidates(candidates)
 
 
 _RE_WEIGHT_STRICT = re.compile(
@@ -2863,30 +3134,99 @@ def _civitai_recommended_weight_available(lora_path, meta=None):
     return False
 
 
-def _apply_recommended_weight(result, lora_path, civitai_data=None, quiet=False):
+_RE_WEIGHT_EDIT_RANGE = re.compile(
+    r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:~|～|—|–|至|到|to|-)\s*([+-]?\d+(?:\.\d+)?)\s*$", re.I)
+_RE_WEIGHT_EDIT_SINGLE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*$")
+
+
+def _recommended_weight_state(lora_path):
+    """读取已持久化的推荐权重：返回 (weight, text, checked, ver_ok)。"""
+    meta = _lm_meta(lora_path) or {}
+    if not isinstance(meta, dict):
+        return None, "", False, False
+    weight, _src = lm_sidecar.recommended_weight(meta)
+    text_val = str(meta.get("recommended_weight_text") or "").strip()
+    checked = meta.get("recommended_weight_checked") is True
+    ver_ok = meta.get("recommended_weight_ver") == _RECOMMENDED_WEIGHT_VER
+    return weight, text_val, checked, ver_ok
+
+
+def _recommended_weight_needs_fetch(lora_path):
+    """按提取逻辑版本判定是否仍需解析推荐权重。"""
+    _weight, _text, checked, ver_ok = _recommended_weight_state(lora_path)
+    if (not checked) or (not ver_ok):
+        return True
+    return _recommended_weight_differs_from_source(_lm_meta(lora_path))
+
+
+def _parse_weight_input(raw):
+    """把用户手输的推荐权重解析成 (weight|None, text|"")。"""
+    value = str(raw or "").strip()
+    value = value.replace("–", "-").replace("—", "-")
+    if not value:
+        return None, ""
+    m = _RE_WEIGHT_EDIT_RANGE.match(value)
+    if m:
+        try:
+            lo, hi = float(m.group(1)), float(m.group(2))
+        except (TypeError, ValueError):
+            return None, ""
+        if not (lo < hi) or lo < -9 or hi > 9:
+            return None, ""
+        weight = round(lo, 2) if 0.01 <= lo <= 1.0 else None
+        return weight, "%s~%s" % (_fmt_num(lo), _fmt_num(hi))
+    m = _RE_WEIGHT_EDIT_SINGLE.match(value)
+    if m:
+        try:
+            num = float(m.group(1))
+        except (TypeError, ValueError):
+            return None, ""
+        if 0.01 <= num <= 1.0:
+            return round(num, 2), ""
+        return None, ""
+    return None, ""
+
+
+def _apply_recommended_weight(result, lora_path, civitai_data=None, quiet=False, force=False):
     """解析作者推荐权重 → 写入返回数据并持久化到 LM sidecar。"""
     try:
-        rec_w, rec_src = _extract_recommended_weight(civitai_data, lora_path)
+        rec_w, rec_src, rec_text = _extract_recommended_weight(civitai_data, lora_path, force=force)
     except Exception as e:
         print(f"⚠️ [MagicPowerLora] 解析推荐权重失败: {e}")
-        rec_w, rec_src = None, ""
+        rec_w, rec_src, rec_text = None, "", None
     data = result.setdefault("data", {})
+    if rec_text:
+        data["recommendedWeightText"] = rec_text
     if rec_w is not None:
         data["recommendedWeight"] = rec_w
         data["recommendedWeightSource"] = rec_src
         data["recommendedWeightSkipped"] = False
         try:
             lm_sidecar.write(lora_path, recommended_weight=rec_w,
-                             recommended_weight_source=rec_src, recommended_weight_checked=True)
+                             recommended_weight_source=rec_src, recommended_weight_checked=True,
+                             recommended_weight_text=rec_text, recommended_weight_ver=_RECOMMENDED_WEIGHT_VER)
             _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
         except Exception as e:
             print(f"⚠️ [MagicPowerLora] 保存推荐权重到信息管理失败: {e}")
         if not quiet:
-            result["recommended_weight_note"] = f"作者推荐权重 {rec_w:.2f}（{rec_src or '已保存'}）"
+            result["recommended_weight_note"] = f"作者推荐权重 {rec_w:.2f}" + (f"（范围 {rec_text}）" if rec_text else f"（{rec_src or '已保存'}）")
         return rec_w
+    if rec_text:
+        data["recommendedWeightSkipped"] = False
+        try:
+            lm_sidecar.write(lora_path, recommended_weight_text=rec_text,
+                             recommended_weight_source=rec_src, recommended_weight_checked=True,
+                             recommended_weight_ver=_RECOMMENDED_WEIGHT_VER)
+            _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
+        except Exception as e:
+            print(f"⚠️ [MagicPowerLora] 保存推荐权重范围到信息管理失败: {e}")
+        if not quiet:
+            result["recommended_weight_note"] = f"作者推荐权重范围 {rec_text}（{rec_src or '已保存'}）"
+        return None
     data["recommendedWeightSkipped"] = True
     try:
-        lm_sidecar.write(lora_path, recommended_weight_checked=True)
+        lm_sidecar.write(lora_path, recommended_weight_checked=True,
+                         recommended_weight_ver=_RECOMMENDED_WEIGHT_VER)
         _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
     except Exception as e:
         print(f"⚠️ [MagicPowerLora] 标记推荐权重已检查失败: {e}")
@@ -2911,6 +3251,10 @@ def _atomic_write_lora_text(destination_path, content, before_replace=None):
 
 def download_file(url, destination_path, before_replace=None, strict=False):
     """下载文件，如果是视频则提取第一帧"""
+    if not _is_allowed_preview_url(url):
+        if strict:
+            raise _MetadataSourceError("仅允许从 Civitai 官方域名通过 HTTPS 下载预览图")
+        return False
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
     }
@@ -3093,7 +3437,7 @@ def _metadata_source_content(data, kind, lora_filename):
         url = image.get("url")
         if not isinstance(url, str) or not url.strip():
             continue
-        if urllib.parse.urlparse(url).scheme.lower() not in ("https", "http"):
+        if not _is_allowed_preview_url(url):
             continue
         is_video = str(image.get("type", "")).lower() == "video" or urllib.parse.urlparse(url).path.lower().endswith(
             (".mp4", ".avi", ".mov", ".mkv", ".webm"))
@@ -3165,9 +3509,9 @@ def _fetch_lora_metadata_locked(lora_path, options, save_path_mode, overwrite, u
               "saved": [], "unchanged": [], "unavailable": [], "failed": []}
     labels = {"txt": "触发词", "json": "介绍信息", "image": "预览图像", "log": "推荐权重"}
     selected = [kind for kind in labels if options.get(f"download_{kind}", True)]
-    saved_rec_w, _ = lm_sidecar.recommended_weight(_lm_meta(lora_path))
-    need_rec_fetch = options.get("download_rec", True) is not False and saved_rec_w is None
     force_refresh = force_refresh or overwrite or update_existing
+    need_rec_fetch = (options.get("download_rec", True) is not False
+                      and (_recommended_weight_needs_fetch(lora_path) or force_refresh))
     store = _get_lora_state_store()
     facts, outcomes, local_reviews, sha256 = {}, {}, {}, None
     messages = []
@@ -3250,7 +3594,9 @@ def _fetch_lora_metadata_locked(lora_path, options, save_path_mode, overwrite, u
         lm_words = lm_sidecar.trigger_words(_lm_meta(lora_path))
         if lm_words and "triggerWords" not in result.get("data", {}):
             result.setdefault("data", {})["triggerWords"] = lm_words
-        _apply_recommended_weight(result, lora_path, civitai_data)
+        _rec_meta = _lm_meta(lora_path)
+        _rec_force = force_refresh or _recommended_weight_differs_from_source(_rec_meta)
+        _apply_recommended_weight(result, lora_path, civitai_data, force=_rec_force)
         _META_INVENTORY_CACHE.clear()
         return result
 
@@ -3389,6 +3735,9 @@ def _fetch_lora_metadata_locked(lora_path, options, save_path_mode, overwrite, u
 @PromptServer.instance.routes.post("/ma/lora/fetch_metadata")
 async def fetch_metadata(request):
     """爬取LoRA元数据；哈希、网络与文件写入均不阻塞事件循环。"""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         if not isinstance(data, dict) or not isinstance(data.get("lora_name"), str) or not data["lora_name"].strip():
@@ -3451,6 +3800,9 @@ def _review_lora_metadata_local(lora_names, types, reviewed=True):
 @PromptServer.instance.routes.post("/ma/lora/local_metadata_review")
 async def review_lora_metadata_local(request):
     """Manual offline adoption/restoration; no hashing, network or sidecar I/O."""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         if not isinstance(data, dict):
@@ -3522,6 +3874,9 @@ async def probe_save_targets(request):
 @PromptServer.instance.routes.post("/ma/lora/save_lora_file")
 async def save_lora_file(request):
     """保存指定LoRA文件的内容（支持保存到magicloradate子目录或同层级）"""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         lora_name = data.get("lora_name") or data.get("lora_filename")
@@ -3536,6 +3891,8 @@ async def save_lora_file(request):
         lora_path = folder_paths.get_full_path("loras", lora_name)
         if not lora_path or not os.path.exists(lora_path):
             return web.json_response({"status": "error", "message": f"LoRA文件未找到: {lora_name}"}, status=404)
+        if os.path.splitext(lora_path)[1].lower() not in _LORA_FILE_SUFFIXES:
+            return web.json_response({"status": "error", "message": "仅允许对 LoRA 权重文件保存关联信息"}, status=400)
         
         lora_dir = os.path.dirname(lora_path)
         lora_basename = os.path.splitext(os.path.basename(lora_path))[0]
@@ -3558,10 +3915,10 @@ async def save_lora_file(request):
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
 
-        # 同步到 Lora-Manager sidecar，让那边也能读到手动编辑的触发词
+        # 同步到 Lora-Manager sidecar，让那边也能读到手动编辑（含清空）的触发词
         if file_type == "txt":
             try:
-                lm_sidecar.write(lora_path, trigger_words=content,
+                lm_sidecar.write(lora_path, trigger_words=content, trigger_words_set=True,
                                  title=lm_sidecar.title(_lm_meta(lora_path)) or None)
                 _LM_META_CACHE.pop(lm_sidecar.sidecar_path(lora_path), None)
             except Exception as e:
@@ -3629,7 +3986,10 @@ async def get_lora_file(request):
 
 @PromptServer.instance.routes.post("/ma/lora/delete_lora_complete")
 async def delete_lora_complete(request):
-    """一键删除LoRA文件及其所有相关文件"""
+    """一键删除LoRA文件及其所有相关文件（优先移入系统回收站，误删可恢复）"""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         data = await request.json()
         lora_name = data.get("lora_name")
@@ -3648,7 +4008,7 @@ async def delete_lora_complete(request):
         
         # 删除主LoRA文件
         try:
-            os.remove(lora_path)
+            _trash(lora_path)
             deleted_files.append(os.path.basename(lora_path))
         except Exception as e:
             return web.json_response({"status": "error", "message": f"无法删除主LoRA文件: {e}"}, status=500)
@@ -3658,7 +4018,7 @@ async def delete_lora_complete(request):
             file_path = os.path.join(lora_dir, f"{lora_basename}{ext}")
             if os.path.exists(file_path):
                 try:
-                    os.remove(file_path)
+                    _trash(file_path)
                     deleted_files.append(os.path.basename(file_path))
                 except Exception as e:
                     print(f"删除文件时出错 {file_path}: {e}")
@@ -3670,7 +4030,7 @@ async def delete_lora_complete(request):
             pattern = os.path.join(magicloradate_dir, f"{lora_basename}.*")
             for file_path in glob.glob(pattern):
                 try:
-                    os.remove(file_path)
+                    _trash(file_path)
                     deleted_files.append(os.path.basename(file_path))
                 except Exception as e:
                     print(f"删除文件时出错 {file_path}: {e}")
@@ -3696,6 +4056,9 @@ async def delete_lora_complete(request):
 @PromptServer.instance.routes.post("/ma/lora/upload_preview")
 async def upload_lora_preview(request):
     """接收原始图片字节，保存为 LoRA 同目录预览图，并同步给 Lora-Manager。"""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         lora_name = str(request.query.get("name") or "").strip()
         if not lora_name:
@@ -3936,6 +4299,9 @@ async def lora_string_media_meta(request):
 @PromptServer.instance.routes.post("/ma/system/open_url")
 async def ma_system_open_url(request):
     """使用系统默认浏览器打开白名单内的模型站链接（仅放行 http/https 与可信域名）。"""
+    _deny = _write_guard(request)
+    if _deny is not None:
+        return _deny
     try:
         body = await request.json()
         url = str((body or {}).get("url", "")).strip()

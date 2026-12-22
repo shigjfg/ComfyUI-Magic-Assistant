@@ -36,7 +36,7 @@ class MagicPhotopeaNode:
         return {
             "required": {
                 # 参数名保持 "image" 以兼容官方遮罩编辑器
-                "image": (files, {"image_upload": True}),
+                "image": (files, {"image_upload": True, "socketless": True}),
             },
             "optional": {
                 "image_input": ("IMAGE", ),
@@ -61,6 +61,8 @@ class MagicPhotopeaNode:
             return float(time.time())
 
         image_path = folder_paths.get_annotated_filepath(image)
+        if not image_path or not os.path.isfile(image_path):
+            return float("NaN")
         m = hashlib.sha256()
         with open(image_path, "rb") as f:
             m.update(f.read())
